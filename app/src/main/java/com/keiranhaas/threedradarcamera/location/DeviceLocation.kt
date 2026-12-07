@@ -3,64 +3,65 @@ package com.keiranhaas.threedradarcamera.location
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.location.Location
 import androidx.core.content.ContextCompat
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlin.coroutines.resume
+import com.google.android.gms.tasks.CancellationTokenSource
+import com.google.android.gms.tasks.Tasks
+import java.util.concurrent.TimeUnit
 
-data class DevicePosition(
-    val latitude: Double,
-    val longitude: Double,
-    val altitudeMeters: Double
-)
+object DeviceLocation {
 
-class DeviceLocation(
-    context: Context
-) {
+    fun hasPreciseLocationPermission(
+        context: Context
+    ): Boolean {
 
-    private val client =
-        LocationServices.getFusedLocationProviderClient(context)
-
-    fun hasPermission(): Boolean {
         return ContextCompat.checkSelfPermission(
-            client.applicationContext,
+            context,
             Manifest.permission.ACCESS_FINE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED ||
-                ContextCompat.checkSelfPermission(
-                    client.applicationContext,
-                    Manifest.permission.ACCESS_COARSE_LOCATION
-                ) == PackageManager.PERMISSION_GRANTED
+        ) == PackageManager.PERMISSION_GRANTED
     }
 
-    suspend fun getCurrentLocation(): DevicePosition? {
+    fun getCurrentLocation(
+        context: Context
+    ): Location? {
 
-        if (!hasPermission()) {
+        if (
+            !hasPreciseLocationPermission(
+                context
+            )
+        ) {
             return null
         }
 
-        return suspendCancellableCoroutine { continuation ->
+        val client =
+            LocationServices
+                .getFusedLocationProviderClient(
+                    context
+                )
 
-            client.getCurrentLocation(
-                Priority.PRIORITY_HIGH_ACCURACY,
-                null
-            ).addOnSuccessListener { location ->
+        val cancellationSource =
+            CancellationTokenSource()
 
-                if (location == null) {
-                    continuation.resume(null)
-                } else {
-                    continuation.resume(
-                        DevicePosition(
-                            latitude = location.latitude,
-                            longitude = location.longitude,
-                            altitudeMeters = location.altitude
-                        )
-                    )
-                }
+        return try {
 
-            }.addOnFailureListener {
-                continuation.resume(null)
-            }
+            Tasks.await(
+                client.getCurrentLocation(
+                    Priority.PRIORITY_HIGH_ACCURACY,
+                    cancellationSource.token
+                ),
+                10,
+                TimeUnit.SECONDS
+            )
+
+        } catch (_: Exception) {
+
+            null
+
+        } finally {
+
+            cancellationSource.cancel()
         }
     }
 }
