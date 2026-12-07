@@ -23,11 +23,18 @@ data class RadarGate(
 
 data class RadarPoint(
     /**
-     * Radar-local ENU coordinates.
+     * Radar-relative East / Up / North coordinates.
      *
      * X = East
      * Y = Up
      * Z = North
+     *
+     * RadarScene converts North to SceneView's -Z
+     * because ARCore Geospatial anchors use EUS:
+     *
+     * X = East
+     * Y = Up
+     * Z = South
      */
     val eastMeters: Float,
     val upMeters: Float,
@@ -48,16 +55,24 @@ data class RadarTilt(
 
 data class RadarVolume(
     val radarId: String,
-
     val radarLatitude: Double,
     val radarLongitude: Double,
+
+    /**
+     * Radar site elevation above mean sea level as supplied
+     * by the NEXRAD VOL data block.
+     *
+     * Phase 2 initially uses this as an approximation to the
+     * WGS84 ellipsoid altitude required by ARCore.
+     *
+     * A future geoid/terrain correction will improve this.
+     */
     val radarAltitudeMeters: Double,
 
     val generatedAtMillis: Long,
 
     val tilts: List<RadarTilt>
 ) {
-
     val pointCount: Int
         get() = tilts.sumOf { it.points.size }
 
