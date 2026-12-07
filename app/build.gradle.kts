@@ -12,7 +12,7 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "com.keiranhaas.3dradarcamera"
+        applicationId = "com.keiranhaas.threedradarcamera"
 
         minSdk = 33
         targetSdk = 36
