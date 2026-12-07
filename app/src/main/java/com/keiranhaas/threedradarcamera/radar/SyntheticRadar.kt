@@ -1,123 +1,121 @@
 package com.keiranhaas.threedradarcamera.radar
 
-import com.keiranhaas.threedradarcamera.model.RadarPoint
-import kotlin.math.cos
-import kotlin.math.sin
+import com.keiranhaas.threedradarcamera.model.RadarSweep
+import com.keiranhaas.threedradarcamera.model.RadarVolume
+import kotlin.math.exp
+import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
+/**
+ * Clearly labelled test volume for checking rendering without network data.
+ *
+ * Reflectivity comes from one analytic 3D storm field, so every tilt samples
+ * the same storm at its true beam height. It is never mixed with real data.
+ */
 object SyntheticRadar {
 
-    private val tiltAngles = listOf(
-        0.5f,
-        1.0f,
-        1.5f,
-        2.0f,
-        3.0f,
-        4.5f
+    private val elevations = floatArrayOf(
+        0.5f, 0.9f, 1.3f, 1.8f, 2.4f, 3.1f, 4.0f, 5.1f, 6.4f, 8.0f, 10.0f, 12.5f, 15.6f, 19.5f
     )
 
-    fun create(): List<RadarPoint> {
-        val points = ArrayList<RadarPoint>()
+    private const val GATE_SPACING_METERS = 250f
+    private const val FIRST_GATE_METERS = 2_125f
+    private const val GATE_COUNT = 480
+    private const val RADIAL_COUNT = 360
 
-        for (elevation in tiltAngles) {
-            val elevationRadians =
-                Math.toRadians(elevation.toDouble())
+    private const val STORM_EAST_METERS = 15_000.0
+    private const val STORM_NORTH_METERS = 25_000.0
 
-            for (azimuth in 0 until 360 step 4) {
-                val azimuthRadians =
-                    Math.toRadians(azimuth.toDouble())
+    fun create(
+        latitude: Double,
+        longitude: Double,
+        groundAltitudeMeters: Double,
+        anchorAltitudeMeters: Double,
+        altitudeIsEllipsoidal: Boolean
+    ): RadarVolume {
+        val frame = RadarGeometry.SiteFrame(latitude, 0.0)
+        val scene = FloatArray(3)
 
-                for (range in 1_000..40_000 step 1_000) {
-
-                    val horizontalRange =
-                        range * cos(elevationRadians)
-
-                    /*
-                     * Meteorological azimuth:
-                     *
-                     * 0°   = North
-                     * 90°  = East
-                     * 180° = South
-                     * 270° = West
-                     */
-                    val east =
-                        (horizontalRange * sin(azimuthRadians)).toFloat()
-
-                    val north =
-                        (horizontalRange * cos(azimuthRadians)).toFloat()
-
-                    val up =
-                        (range * sin(elevationRadians)).toFloat()
-
-                    /*
-                     * Synthetic storm cell.
-                     *
-                     * The storm is intentionally offset from the radar
-                     * so that the 3D structure is obvious when viewed
-                     * through AR.
-                     */
-                    val stormEast = 10_000f
-                    val stormNorth = 18_000f
-
-                    val horizontalDistance =
-                        sqrt(
-                            (east - stormEast) * (east - stormEast) +
-                                (north - stormNorth) * (north - stormNorth)
-                        )
-
-                    /*
-                     * Give the storm a vertical structure.
-                     *
-                     * Higher tilts become weaker, producing a
-                     * recognizable 3D storm column rather than
-                     * identical copies of the same 2D sweep.
-                     */
-                    val tiltFactor = when {
-                        elevation <= 1.0f -> 1.00f
-                        elevation <= 2.0f -> 0.90f
-                        elevation <= 3.0f -> 0.75f
-                        else -> 0.55f
-                    }
-
-                    val reflectivity = when {
-                        horizontalDistance < 2_000f ->
-                            58f * tiltFactor
-
-                        horizontalDistance < 4_000f ->
-                            50f * tiltFactor
-
-                        horizontalDistance < 6_000f ->
-                            42f * tiltFactor
-
-                        horizontalDistance < 8_000f ->
-                            34f * tiltFactor
-
-                        horizontalDistance < 10_000f ->
-                            26f * tiltFactor
-
-                        else ->
-                            0f
-                    }
-
-                    /*
-                     * Only create gates that would actually be
-                     * interesting to the radar display.
-                     */
-                    if (reflectivity >= 20f) {
-                        points += RadarPoint(
-                            eastMeters = east,
-                            upMeters = up,
-                            northMeters = north,
-                            reflectivityDbz = reflectivity,
-                            azimuthDegrees = azimuth.toFloat(),
-                            elevationDegrees = elevation,
-                            rangeMeters = range.toFloat()
-                        )
+        val sweeps = elevations.mapIndexed { index, elevation ->
+            val values = ShortArray(RADIAL_COUNT * GATE_COUNT) { RadarSweep.NO_DATA }
+            for (radial in 0 until RADIAL_COUNT) {
+                val azimuth = radial + 0.5
+                for (gate in 0 until GATE_COUNT) {
+                    val range = FIRST_GATE_METERS + gate * GATE_SPACING_METERS
+                    frame.toScene(range.toDouble(), azimuth, elevation.toDouble(), scene, 0)
+                    val dbz = stormReflectivity(
+                        east = scene[0].toDouble(),
+                        north = -scene[2].toDouble(),
+                        heightAboveGround = heightAboveGround(scene)
+                    )
+                    if (dbz >= 0.0) {
+                        values[radial * GATE_COUNT + gate] = (dbz * 10.0).roundToInt().toShort()
                     }
                 }
             }
+
+            RadarSweep(
+                elevationNumber = index + 1,
+                elevationDegrees = elevation,
+                firstGateMeters = FIRST_GATE_METERS,
+                gateSpacingMeters = GATE_SPACING_METERS,
+                gateCount = GATE_COUNT,
+                azimuthSpacingDegrees = 1f,
+                azimuthDegrees = FloatArray(RADIAL_COUNT) { it + 0.5f },
+                radialElevationDegrees = FloatArray(RADIAL_COUNT) { elevation },
+                reflectivityTenths = values
+            )
         }
 
-        return points
+        return RadarVolume(
+            radarId = "SYNTHETIC",
+            radarLatitude = latitude,
+            radarLongitude = longitude,
+            radarAltitudeMeters = groundAltitudeMeters,
+            feedhornHeightMeters = 0.0,
+            generatedAtMillis = System.currentTimeMillis(),
+            sweeps = sweeps,
+            isSynthetic = true,
+            anchorAltitudeMeters = anchorAltitudeMeters,
+            geoidCorrected = altitudeIsEllipsoidal
+        )
+    }
+
+    private fun heightAboveGround(scene: FloatArray): Double {
+        val horizontal = sqrt(scene[0].toDouble() * scene[0] + scene[2].toDouble() * scene[2])
+        val earthRadius = 6_371_000.0
+        val up = scene[1].toDouble()
+        return sqrt(horizontal * horizontal + (earthRadius + up) * (earthRadius + up)) - earthRadius
+    }
+
+    private fun stormReflectivity(east: Double, north: Double, heightAboveGround: Double): Double {
+        val dx = east - STORM_EAST_METERS
+        val dy = north - STORM_NORTH_METERS
+        val distance = sqrt(dx * dx + dy * dy)
+
+        val coreTop = 13_000.0
+        if (heightAboveGround > coreTop) return -1.0
+
+        val coreRadius = 6_000.0 * (1.0 - 0.35 * heightAboveGround / coreTop)
+        val core = 62.0 * exp(-(distance * distance) / (2.0 * coreRadius * coreRadius)) *
+            (1.0 - 0.55 * heightAboveGround / coreTop)
+
+        val anvil =
+            if (heightAboveGround in 9_000.0..12_500.0 && dx > -5_000.0 && dx < 45_000.0) {
+                22.0 * exp(-(dy * dy) / (2.0 * 9_000.0 * 9_000.0))
+            } else {
+                0.0
+            }
+
+        val stratiform =
+            if (heightAboveGround < 4_500.0) {
+                24.0 * exp(-(distance * distance) / (2.0 * 28_000.0 * 28_000.0))
+            } else {
+                0.0
+            }
+
+        val value = max(core, max(anvil, stratiform))
+        return if (value >= 5.0) value else -1.0
     }
 }
