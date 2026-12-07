@@ -1,25 +1,23 @@
 package com.keiranhaas.threedradarcamera
 
 import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.remember
-import com.keiranhaas.threedradarcamera.location.DeviceLocation
-import com.keiranhaas.threedradarcamera.network.RadarRepository
-import com.keiranhaas.threedradarcamera.radar.NexradLevel2Parser
-import com.keiranhaas.threedradarcamera.ui.AugmentedRadarTheme
+import androidx.core.content.ContextCompat
 import com.keiranhaas.threedradarcamera.ui.RadarScreen
+import com.keiranhaas.threedradarcamera.ui.theme.AugmentedRadarTheme
 
 class MainActivity : ComponentActivity() {
 
     private val permissionLauncher =
         registerForActivityResult(
-            ActivityResultContracts.RequestMultiplePermissions()
+            ActivityResultContracts
+                .RequestMultiplePermissions()
         ) {
-            // RadarScreen handles unavailable location.
+            showApp()
         }
 
     override fun onCreate(
@@ -27,19 +25,45 @@ class MainActivity : ComponentActivity() {
     ) {
         super.onCreate(savedInstanceState)
 
-        permissionLauncher.launch(
-            arrayOf(
-                Manifest.permission.CAMERA,
-                Manifest.permission.ACCESS_FINE_LOCATION,
-                Manifest.permission.ACCESS_COARSE_LOCATION
+        if (
+            hasPermission(
+                Manifest.permission.CAMERA
+            ) &&
+            hasPermission(
+                Manifest.permission.ACCESS_FINE_LOCATION
             )
-        )
+        ) {
+            showApp()
+        } else {
+
+            permissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.CAMERA,
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                )
+            )
+        }
+    }
+
+    private fun showApp() {
 
         setContent {
 
             AugmentedRadarTheme {
-RadarScreen()
+
+                RadarScreen()
             }
         }
+    }
+
+    private fun hasPermission(
+        permission: String
+    ): Boolean {
+
+        return ContextCompat.checkSelfPermission(
+            this,
+            permission
+        ) == PackageManager.PERMISSION_GRANTED
     }
 }
