@@ -38,29 +38,7 @@ class MainActivity : ComponentActivity() {
         setContent {
 
             AugmentedRadarTheme {
-
-                val location =
-                    remember {
-                        DeviceLocation(
-                            applicationContext
-                        )
-                    }
-
-                val repository =
-                    remember {
-                        RadarRepository()
-                    }
-
-                val parser =
-                    remember {
-                        NexradLevel2Parser()
-                    }
-
-                RadarScreen(
-                    locationProvider = location,
-                    repository = repository,
-                    parser = parser
-                )
+RadarScreen()
             }
         }
     }
