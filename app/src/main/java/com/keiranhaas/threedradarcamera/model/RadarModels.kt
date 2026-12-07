@@ -22,10 +22,22 @@ data class RadarGate(
 )
 
 data class RadarPoint(
-    val xMeters: Float,
-    val yMeters: Float,
-    val zMeters: Float,
-    val reflectivityDbz: Float
+    /**
+     * Radar-local ENU coordinates.
+     *
+     * X = East
+     * Y = Up
+     * Z = North
+     */
+    val eastMeters: Float,
+    val upMeters: Float,
+    val northMeters: Float,
+
+    val reflectivityDbz: Float,
+
+    val azimuthDegrees: Float,
+    val elevationDegrees: Float,
+    val rangeMeters: Float
 )
 
 data class RadarTilt(
@@ -36,12 +48,19 @@ data class RadarTilt(
 
 data class RadarVolume(
     val radarId: String,
+
     val radarLatitude: Double,
     val radarLongitude: Double,
     val radarAltitudeMeters: Double,
+
     val generatedAtMillis: Long,
+
     val tilts: List<RadarTilt>
 ) {
+
     val pointCount: Int
         get() = tilts.sumOf { it.points.size }
+
+    val allPoints: List<RadarPoint>
+        get() = tilts.flatMap { it.points }
 }
