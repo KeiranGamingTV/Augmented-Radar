@@ -1,890 +1,446 @@
 package com.keiranhaas.threedradarcamera.radar
 
-import com.keiranhaas.threedradarcamera.model.RadarPoint
-import com.keiranhaas.threedradarcamera.model.RadarTilt
+import com.keiranhaas.threedradarcamera.model.RadarSweep
 import com.keiranhaas.threedradarcamera.model.RadarVolume
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.time.Instant
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
+/**
+ * NEXRAD Archive II (Level II) reflectivity decoder.
+ *
+ * Layout follows ROC ICD 2620002 (Message 31) and matches Py-ART / MetPy:
+ * - 24-byte volume header: "AR2V00xx.nnn", date (uint32 @12), time ms (uint32 @16), ICAO @20.
+ * - Then either LDM blocks (int32 control word + BZip2 stream) or raw records.
+ * - Each record: 12-byte CTM header + 16-byte message header + body.
+ *   Message 31 length = halfwords * 2 (+12 CTM); all other messages use 2432-byte frames.
+ * - Generic data block header is 28 bytes; word size @19, scale @20, offset @24.
+ */
 class NexradLevel2Parser {
 
     private companion object {
-
         const val VOLUME_HEADER_SIZE = 24
-        const val COMPRESSION_RECORD_SIZE = 12
-
         const val CTM_HEADER_SIZE = 12
         const val MESSAGE_HEADER_SIZE = 16
-
         const val LEGACY_RECORD_SIZE = 2432
-
         const val MESSAGE_TYPE_31 = 31
-
-        const val MESSAGE_31_HEADER_SIZE = 72
-
-        const val DATA_BLOCK_HEADER_SIZE = 24
-
-        const val MINIMUM_REFLECTIVITY = 5f
-
-        const val MAX_RENDER_RANGE_METERS = 230_000f
+        const val MESSAGE_31_HEADER_SIZE = 32
+        const val MAX_BLOCK_POINTERS = 10
+        const val DATA_BLOCK_HEADER_SIZE = 28
+        const val VOLUME_BLOCK_SIZE = 44
+        const val RAW_MISSING = 0
+        const val RAW_RANGE_FOLDED = 1
     }
 
     fun parse(data: ByteArray): RadarVolume {
-
-        require(data.size >=
-            VOLUME_HEADER_SIZE + COMPRESSION_RECORD_SIZE
-        ) {
-            "NEXRAD file is too small"
+        if (data.size < VOLUME_HEADER_SIZE + CTM_HEADER_SIZE) {
+            throw IOException("NEXRAD file is too small (${data.size} bytes)")
         }
 
-        val volumeHeader =
-            parseVolumeHeader(data)
+        val signature = String(data, 0, 4, Charsets.US_ASCII)
+        if (signature != "AR2V" && signature != "ARCH") {
+            throw IOException("Not an Archive II file (signature '$signature')")
+        }
 
-        val recordData =
-            decodeRecordPayload(data)
+        val state = VolumeState(
+            radarId = readAscii(data, 20, 4),
+            generatedAtMillis =
+                (readUInt32(data, 12) - 1L) * 86_400_000L + readUInt32(data, 16)
+        )
 
-        val volumeState =
-            VolumeState(
-                radarId = volumeHeader.radarId,
-                radarLatitude = 0.0,
-                radarLongitude = 0.0,
-                radarAltitudeMeters = 0.0,
-                generatedAtMillis = volumeHeader.generatedAtMillis
-            )
+        val reader = RecordReader(state)
 
-        var offset = 0
-
-        while (
-            offset +
-            CTM_HEADER_SIZE +
-            MESSAGE_HEADER_SIZE <=
-            recordData.size
-        ) {
-
-            val recordStart = offset
-
-            /*
-             * Archive II records begin with a 12-byte CTM
-             * header.
-             */
-            offset += CTM_HEADER_SIZE
-
-            val messageSizeHalfwords =
-                readUnsignedShort(
-                    recordData,
-                    offset
-                )
-
-            val messageType =
-                recordData[offset + 3].toInt() and 0xFF
-
-            /*
-             * Determine the record length.
-             *
-             * Message 31 uses its message header size.
-             * Legacy records use the 2432-byte Archive II
-             * record size.
-             */
-            val recordLength =
-                when {
-                    messageSizeHalfwords == 0 ->
-                        LEGACY_RECORD_SIZE
-
-                    messageSizeHalfwords == 0xFFFF ->
-                        readExtendedMessageLength(
-                            recordData,
-                            offset
-                        )
-
-                    messageType == 29 ||
-                    messageType == MESSAGE_TYPE_31 ->
-                        CTM_HEADER_SIZE +
-                            messageSizeHalfwords * 2
-
-                    else ->
-                        LEGACY_RECORD_SIZE
-                }
-
-            if (
-                recordLength <= 0 ||
-                recordStart + recordLength >
-                recordData.size
-            ) {
-                break
-            }
-
-            if (messageType == MESSAGE_TYPE_31) {
-                parseMessage31(
-                    recordData = recordData,
-                    messageHeaderOffset = offset,
-                    recordStart = recordStart,
-                    recordLength = recordLength,
-                    state = volumeState
+        if (isBzipCompressed(data)) {
+            decodeLdmBlocks(data, reader)
+        } else {
+            val marker = readUInt16(data, VOLUME_HEADER_SIZE + 4)
+            if (marker != 0 && marker != LEGACY_RECORD_SIZE) {
+                throw IOException(
+                    "Unknown Archive II compression record (0x%04X)".format(marker)
                 )
             }
+            reader.feed(data, VOLUME_HEADER_SIZE, data.size)
+        }
+        reader.finish()
 
-            offset =
-                recordStart + recordLength
+        if (!state.hasSiteLocation) {
+            throw IOException("No Message 31 VOL block was found")
         }
 
-        require(volumeState.radarLatitude != 0.0 ||
-                volumeState.radarLongitude != 0.0) {
-            "No NEXRAD VOL block was found"
+        val sweeps = state.buildSweeps()
+        if (sweeps.isEmpty()) {
+            throw IOException("No reflectivity (REF) data was found")
         }
-
-        val tilts =
-            volumeState.tilts
-                .map { (elevationNumber, state) ->
-                    RadarTilt(
-                        elevationNumber = elevationNumber,
-                        elevationDegrees = state.elevationDegrees,
-                        points = state.points
-                    )
-                }
-                .sortedBy { it.elevationNumber }
 
         return RadarVolume(
-            radarId = volumeState.radarId,
-            radarLatitude = volumeState.radarLatitude,
-            radarLongitude = volumeState.radarLongitude,
-            radarAltitudeMeters = volumeState.radarAltitudeMeters,
-            generatedAtMillis = volumeState.generatedAtMillis,
-            tilts = tilts
+            radarId = state.radarId,
+            radarLatitude = state.latitude,
+            radarLongitude = state.longitude,
+            radarAltitudeMeters = state.siteAmslMeters,
+            feedhornHeightMeters = state.feedhornAglMeters,
+            generatedAtMillis = state.generatedAtMillis,
+            sweeps = sweeps,
+            parserWarnings = state.warnings()
         )
     }
 
-    private fun parseVolumeHeader(
-        data: ByteArray
-    ): VolumeHeader {
-
-        val radarId =
-            String(
-                data,
-                16,
-                4,
-                Charsets.US_ASCII
-            ).trim()
-
-        val modifiedJulianDate =
-            readUnsignedInt(data, 12)
-
-        val timeMilliseconds =
-            readUnsignedInt(data, 16)
-
-        /*
-         * NEXRAD's modified Julian date uses:
-         *
-         * 1 = January 1, 1970
-         */
-        val generatedAtMillis =
-            (
-                (modifiedJulianDate - 1L) *
-                    86_400_000L
-                ) +
-                timeMilliseconds
-
-        return VolumeHeader(
-            radarId = radarId,
-            generatedAtMillis = generatedAtMillis
-        )
+    private fun isBzipCompressed(data: ByteArray): Boolean {
+        val start = VOLUME_HEADER_SIZE + 4
+        return data.size > start + 2 &&
+            data[start] == 'B'.code.toByte() &&
+            data[start + 1] == 'Z'.code.toByte() &&
+            data[start + 2] == 'h'.code.toByte()
     }
 
-    private fun decodeRecordPayload(
-        data: ByteArray
-    ): ByteArray {
+    private fun decodeLdmBlocks(data: ByteArray, reader: RecordReader) {
+        var cursor = VOLUME_HEADER_SIZE
+        var blocks = 0
 
-        val compressionRecordOffset =
-            VOLUME_HEADER_SIZE
+        while (cursor + 4 <= data.size) {
+            val length = abs(readInt32(data, cursor))
+            if (length == 0) break
 
-        val compressionSignature =
-            String(
-                data,
-                compressionRecordOffset + 4,
-                2,
-                Charsets.US_ASCII
-            )
-
-        /*
-         * BZ indicates the compressed Archive II format.
-         *
-         * Otherwise the remainder of the file contains
-         * uncompressed Archive II records.
-         */
-        return if (compressionSignature == "BZ") {
-            decompressBzipRecords(
-                data,
-                compressionRecordOffset
-            )
-        } else {
-            data.copyOfRange(
-                VOLUME_HEADER_SIZE +
-                    COMPRESSION_RECORD_SIZE,
-                data.size
-            )
-        }
-    }
-
-    private fun decompressBzipRecords(
-        data: ByteArray,
-        compressionRecordOffset: Int
-    ): ByteArray {
-
-        /*
-         * The NEXRAD compressed format contains a control
-         * word followed by BZip2 data. Additional BZip2
-         * streams may follow in the same file.
-         *
-         * We use Commons Compress here rather than assuming
-         * the entire file is one conventional .bz2 archive.
-         */
-        var cursor =
-            compressionRecordOffset + 4
-
-        val output =
-            ByteArrayOutputStream()
-
-        while (cursor + 3 < data.size) {
-
-            if (
-                data[cursor].toInt() != 'B'.code ||
-                data[cursor + 1].toInt() != 'Z'.code ||
-                data[cursor + 2].toInt() != 'h'.code
-            ) {
+            val start = cursor + 4
+            if (start + length > data.size) {
+                reader.state.truncatedBlocks++
                 break
             }
 
-            val compressedInput =
-                ByteArrayInputStream(
-                    data,
-                    cursor,
-                    data.size - cursor
-                )
+            val decompressed = BZip2CompressorInputStream(
+                ByteArrayInputStream(data, start, length),
+                true
+            ).use { it.readAllBytes() }
 
-            val bz2 =
-                BZip2CompressorInputStream(
-                    compressedInput,
-                    false
-                )
+            reader.feed(decompressed, 0, decompressed.size)
+            cursor = start + length
+            blocks++
+        }
 
-            bz2.use { stream ->
+        if (blocks == 0) {
+            throw IOException("NEXRAD BZip2 payload could not be decoded")
+        }
+    }
 
-                val buffer =
-                    ByteArray(64 * 1024)
+    private inner class RecordReader(val state: VolumeState) {
 
-                while (true) {
-                    val count =
-                        stream.read(buffer)
+        private var pending = ByteArray(0)
 
-                    if (count <= 0) {
-                        break
-                    }
-
-                    output.write(
-                        buffer,
-                        0,
-                        count
-                    )
-                }
-
-                val compressedCount =
-                    stream.compressedCount
-
-                if (compressedCount <= 0) {
-                    break
-                }
-
-                cursor +=
-                    compressedCount.toInt()
+        fun feed(source: ByteArray, from: Int, to: Int) {
+            val buffer: ByteArray
+            var offset: Int
+            val end: Int
+            if (pending.isEmpty()) {
+                buffer = source
+                offset = from
+                end = to
+            } else {
+                buffer = pending + source.copyOfRange(from, to)
+                offset = 0
+                end = buffer.size
             }
 
-            /*
-             * Each additional compressed block is preceded
-             * by a four-byte control word.
-             */
-            cursor += 4
+            while (offset + CTM_HEADER_SIZE + MESSAGE_HEADER_SIZE <= end) {
+                val header = offset + CTM_HEADER_SIZE
+                val halfwords = readUInt16(buffer, header)
+                val type = buffer[header + 3].toInt() and 0xFF
+
+                val length =
+                    if (type == MESSAGE_TYPE_31 && halfwords * 2 >= MESSAGE_HEADER_SIZE) {
+                        CTM_HEADER_SIZE + halfwords * 2
+                    } else {
+                        LEGACY_RECORD_SIZE
+                    }
+
+                if (offset + length > end) break
+
+                if (type == MESSAGE_TYPE_31) {
+                    parseMessage31(
+                        buffer,
+                        header + MESSAGE_HEADER_SIZE,
+                        offset + length,
+                        state
+                    )
+                }
+                offset += length
+            }
+
+            pending = if (offset < end) buffer.copyOfRange(offset, end) else ByteArray(0)
         }
 
-        if (output.size() == 0) {
-            throw IOException(
-                "NEXRAD BZip2 payload could not be decoded"
-            )
+        fun finish() {
+            if (pending.size >= CTM_HEADER_SIZE + MESSAGE_HEADER_SIZE) {
+                state.truncatedBlocks++
+            }
+            pending = ByteArray(0)
         }
-
-        return output.toByteArray()
     }
 
     private fun parseMessage31(
-        recordData: ByteArray,
-        messageHeaderOffset: Int,
-        recordStart: Int,
-        recordLength: Int,
+        buffer: ByteArray,
+        start: Int,
+        end: Int,
         state: VolumeState
     ) {
+        if (start + MESSAGE_31_HEADER_SIZE > end) return
+        state.message31Count++
 
-        val messageDataOffset =
-            messageHeaderOffset +
-                MESSAGE_HEADER_SIZE
-
-        val messageDataLength =
-            recordLength -
-                CTM_HEADER_SIZE -
-                MESSAGE_HEADER_SIZE
-
-        if (
-            messageDataLength <
-            MESSAGE_31_HEADER_SIZE
-        ) {
-            return
-        }
-
-        if (
-            messageDataOffset +
-            MESSAGE_31_HEADER_SIZE >
-            recordData.size
-        ) {
-            return
-        }
-
-        val message =
-            recordData.copyOfRange(
-                messageDataOffset,
-                (
-                    messageDataOffset +
-                        messageDataLength
-                ).coerceAtMost(recordData.size)
-            )
-
-        val stationId =
-            readAscii(
-                message,
-                0,
-                4
-            )
-
-        val azimuthDegrees =
-            readFloat(message, 12)
-
-        val compression =
-            message[16].toInt() and 0xFF
-
-        val elevationNumber =
-            message[22].toInt() and 0xFF
-
-        val elevationDegrees =
-            readFloat(message, 24)
-
-        val blockCount =
-            readUnsignedShort(message, 30)
-
-        /*
-         * Message 31 Build 18/current format carries ten
-         * four-byte block pointers beginning at byte 32.
-         *
-         * We intentionally read all ten rather than assuming
-         * REF is always at a fixed pointer.
-         */
-        val pointerCount = 10
-
-        val availablePointers =
-            minOf(
-                pointerCount,
-                (message.size - 32) / 4
-            )
+        val azimuth = readFloat(buffer, start + 12)
+        val compression = buffer[start + 16].toInt() and 0xFF
+        val azimuthSpacingCode = buffer[start + 20].toInt() and 0xFF
+        val elevationNumber = buffer[start + 22].toInt() and 0xFF
+        val elevation = readFloat(buffer, start + 24)
+        val blockCount = readUInt16(buffer, start + 30)
 
         if (compression != 0) {
-            /*
-             * We don't silently decode a compressed Message 31
-             * using the uncompressed block layout.
-             */
+            state.compressedRadialsSkipped++
             return
         }
 
-        var reflectivityBlock:
-            DataBlock? = null
+        val pointerCount = minOf(blockCount, MAX_BLOCK_POINTERS)
+        var reflectivity: ReflectivityBlock? = null
 
-        var volumeBlock:
-            VolumeBlock? = null
+        for (index in 0 until pointerCount) {
+            val pointerOffset = start + MESSAGE_31_HEADER_SIZE + index * 4
+            if (pointerOffset + 4 > end) break
 
-        for (index in 0 until availablePointers) {
+            val pointer = readUInt32(buffer, pointerOffset)
+            if (pointer <= 0L) continue
 
-            val pointer =
-                readUnsignedInt(
-                    message,
-                    32 + index * 4
-                ).toInt()
+            val block = start + pointer.toInt()
+            if (block < start || block + 4 > end) continue
 
-            if (
-                pointer <= 0 ||
-                pointer >= message.size
-            ) {
-                continue
-            }
-
-            val blockName =
-                readAscii(
-                    message,
-                    pointer + 1,
-                    3
-                )
-
-            when (blockName) {
-
-                "VOL" -> {
-                    volumeBlock =
-                        parseVolumeBlock(
-                            message,
-                            pointer
-                        )
+            when (readAscii(buffer, block + 1, 3)) {
+                "VOL" -> if (block + VOLUME_BLOCK_SIZE <= end) {
+                    state.latitude = readFloat(buffer, block + 8).toDouble()
+                    state.longitude = readFloat(buffer, block + 12).toDouble()
+                    state.siteAmslMeters = readInt16(buffer, block + 16).toDouble()
+                    state.feedhornAglMeters = readUInt16(buffer, block + 18).toDouble()
+                    state.hasSiteLocation = true
                 }
 
-                "REF" -> {
-                    reflectivityBlock =
-                        parseDataBlock(
-                            message,
-                            pointer
-                        )
-                }
+                "REF" -> reflectivity = readReflectivityBlock(buffer, block, end, state)
             }
         }
 
-        /*
-         * The volume constants can appear in any pointer
-         * position, so update radar metadata whenever one is
-         * encountered.
-         */
-        volumeBlock?.let { volume ->
+        val ref = reflectivity ?: return
+        if (!azimuth.isFinite() || !elevation.isFinite()) {
+            state.invalidRadialsSkipped++
+            return
+        }
 
-            state.radarLatitude =
-                volume.latitude
+        val azimuthSpacing = when (azimuthSpacingCode) {
+            1 -> 0.5f
+            2 -> 1.0f
+            else -> 0f
+        }
 
-            state.radarLongitude =
-                volume.longitude
+        state.sweep(elevationNumber).add(
+            RadialRecord(
+                azimuthDegrees = ((azimuth % 360f) + 360f) % 360f,
+                elevationDegrees = elevation,
+                azimuthSpacingDegrees = azimuthSpacing,
+                firstGateMeters = ref.firstGateMeters,
+                gateSpacingMeters = ref.gateSpacingMeters,
+                values = ref.values
+            )
+        )
+    }
 
-            state.radarAltitudeMeters =
-                volume.siteAmslMeters.toDouble()
+    private fun readReflectivityBlock(
+        buffer: ByteArray,
+        block: Int,
+        end: Int,
+        state: VolumeState
+    ): ReflectivityBlock? {
+        if (block + DATA_BLOCK_HEADER_SIZE > end) return null
+
+        val gateCount = readUInt16(buffer, block + 8)
+        val firstGateMeters = readUInt16(buffer, block + 10).toFloat()
+        val gateSpacingMeters = readUInt16(buffer, block + 12).toFloat()
+        val wordSize = buffer[block + 19].toInt() and 0xFF
+        val scale = readFloat(buffer, block + 20)
+        val offset = readFloat(buffer, block + 24)
+
+        val bytesPerGate = when (wordSize) {
+            8 -> 1
+            16 -> 2
+            else -> {
+                state.invalidRadialsSkipped++
+                return null
+            }
         }
 
         if (
-            reflectivityBlock == null ||
-            reflectivityBlock.numGates <= 0
+            gateCount == 0 ||
+            gateSpacingMeters <= 0f ||
+            scale == 0f ||
+            !scale.isFinite() ||
+            !offset.isFinite()
         ) {
-            return
+            state.invalidRadialsSkipped++
+            return null
         }
 
-        val ref =
-            reflectivityBlock
+        val dataStart = block + DATA_BLOCK_HEADER_SIZE
+        if (dataStart + gateCount * bytesPerGate > end) {
+            state.invalidRadialsSkipped++
+            return null
+        }
 
-        val tiltState =
-            state.tilts.getOrPut(
-                elevationNumber
-            ) {
-                TiltState(
-                    elevationDegrees =
-                        elevationDegrees
-                )
-            }
-
-        /*
-         * NEXRAD REF values use:
-         *
-         * physical value =
-         *      (raw - offset) / scale
-         *
-         * Raw 0 = missing
-         * Raw 1 = range-folded
-         *
-         * This matches the established MetPy/Py-ART
-         * implementations of Message 31.
-         */
-        for (gateIndex in 0 until ref.numGates) {
-
+        val values = ShortArray(gateCount)
+        for (gate in 0 until gateCount) {
             val raw =
-                ref.readGate(gateIndex)
+                if (bytesPerGate == 1) {
+                    buffer[dataStart + gate].toInt() and 0xFF
+                } else {
+                    readUInt16(buffer, dataStart + gate * 2)
+                }
 
-            if (raw <= 1) {
-                continue
-            }
-
-            val reflectivity =
-                (
-                    raw.toFloat() -
-                        ref.offset
-                    ) /
-                    ref.scale
-
-            if (
-                !reflectivity.isFinite() ||
-                reflectivity < MINIMUM_REFLECTIVITY ||
-                reflectivity > 80f
-            ) {
-                continue
-            }
-
-            val rangeMeters =
-                (
-                    ref.firstGateKilometers +
-                        gateIndex *
-                        ref.gateWidthKilometers
-                    ) *
-                    1000.0
-
-            if (
-                rangeMeters >
-                MAX_RENDER_RANGE_METERS
-            ) {
-                continue
-            }
-
-            val local =
-                RadarGeometry.polarToLocal(
-                    rangeMeters =
-                        rangeMeters,
-                    azimuthDegrees =
-                        azimuthDegrees.toDouble(),
-                    elevationDegrees =
-                        elevationDegrees.toDouble(),
-                    radarAntennaHeightMeters =
-                        volumeBlock?.feedhornAglMeters
-                            ?.toDouble()
-                            ?: 0.0
-                )
-
-            tiltState.points +=
-                RadarPoint(
-                    eastMeters =
-                        local.eastMeters,
-                    upMeters =
-                        local.upMeters,
-                    northMeters =
-                        local.northMeters,
-                    reflectivityDbz =
-                        reflectivity,
-                    azimuthDegrees =
-                        azimuthDegrees,
-                    elevationDegrees =
-                        elevationDegrees,
-                    rangeMeters =
-                        rangeMeters.toFloat()
-                )
+            values[gate] =
+                if (raw == RAW_MISSING || raw == RAW_RANGE_FOLDED) {
+                    RadarSweep.NO_DATA
+                } else {
+                    val dbz = (raw - offset) / scale
+                    if (dbz.isFinite() && dbz > -100f && dbz < 200f) {
+                        (dbz * 10f).roundToInt().toShort()
+                    } else {
+                        RadarSweep.NO_DATA
+                    }
+                }
         }
 
-        /*
-         * stationId is normally identical to the volume header
-         * station identifier. Keep this check here because it
-         * makes malformed records easier to diagnose.
-         */
-        if (
-            state.radarId.isBlank() &&
-            stationId.isNotBlank()
-        ) {
-            state.radarId = stationId
-        }
-
-        /*
-         * blockCount is useful when diagnosing unusual files.
-         * We deliberately do not require an exact count because
-         * the format allows optional blocks.
-         */
-        if (blockCount <= 0) {
-            return
-        }
+        return ReflectivityBlock(firstGateMeters, gateSpacingMeters, values)
     }
 
-    private fun parseVolumeBlock(
-        message: ByteArray,
-        pointer: Int
-    ): VolumeBlock? {
+    private class ReflectivityBlock(
+        val firstGateMeters: Float,
+        val gateSpacingMeters: Float,
+        val values: ShortArray
+    )
 
-        if (
-            pointer + 44 >
-            message.size
-        ) {
-            return null
-        }
-
-        val latitude =
-            readFloat(
-                message,
-                pointer + 8
-            ).toDouble()
-
-        val longitude =
-            readFloat(
-                message,
-                pointer + 12
-            ).toDouble()
-
-        val siteAmslMeters =
-            readShort(
-                message,
-                pointer + 16
-            )
-
-        val feedhornAglMeters =
-            readUnsignedShort(
-                message,
-                pointer + 18
-            )
-
-        return VolumeBlock(
-            latitude = latitude,
-            longitude = longitude,
-            siteAmslMeters = siteAmslMeters,
-            feedhornAglMeters =
-                feedhornAglMeters
-        )
-    }
-
-    private fun parseDataBlock(
-        message: ByteArray,
-        pointer: Int
-    ): DataBlock? {
-
-        if (
-            pointer +
-            DATA_BLOCK_HEADER_SIZE >
-            message.size
-        ) {
-            return null
-        }
-
-        val numGates =
-            readUnsignedShort(
-                message,
-                pointer + 8
-            )
-
-        val firstGateKilometers =
-            readUnsignedShort(
-                message,
-                pointer + 10
-            ) / 1000.0
-
-        val gateWidthKilometers =
-            readUnsignedShort(
-                message,
-                pointer + 12
-            ) / 1000.0
-
-        val wordSize =
-            message[pointer + 17].toInt() and 0xFF
-
-        val scale =
-            readFloat(
-                message,
-                pointer + 18
-            )
-
-        val offset =
-            readFloat(
-                message,
-                pointer + 22
-            )
-
-        if (
-            wordSize != 8 &&
-            wordSize != 16
-        ) {
-            return null
-        }
-
-        val bytesPerGate =
-            if (wordSize == 16) 2 else 1
-
-        val dataOffset =
-            pointer +
-                DATA_BLOCK_HEADER_SIZE
-
-        val dataEnd =
-            dataOffset +
-                numGates *
-                bytesPerGate
-
-        if (
-            dataOffset < 0 ||
-            dataEnd > message.size
-        ) {
-            return null
-        }
-
-        return DataBlock(
-            data = message,
-            dataOffset = dataOffset,
-            numGates = numGates,
-            firstGateKilometers =
-                firstGateKilometers,
-            gateWidthKilometers =
-                gateWidthKilometers,
-            wordSize = wordSize,
-            scale = scale,
-            offset = offset
-        )
-    }
-
-    private fun readExtendedMessageLength(
-        data: ByteArray,
-        offset: Int
-    ): Int {
-
-        val high =
-            readUnsignedShort(
-                data,
-                offset + 12
-            )
-
-        val low =
-            readUnsignedShort(
-                data,
-                offset + 14
-            )
-
-        return (
-            (high shl 16) or low
-            ) +
-            CTM_HEADER_SIZE
-    }
-
-    private fun readUnsignedShort(
-        data: ByteArray,
-        offset: Int
-    ): Int {
-
-        return ByteBuffer
-            .wrap(data, offset, 2)
-            .order(ByteOrder.BIG_ENDIAN)
-            .short
-            .toInt() and 0xFFFF
-    }
-
-    private fun readShort(
-        data: ByteArray,
-        offset: Int
-    ): Int {
-
-        return ByteBuffer
-            .wrap(data, offset, 2)
-            .order(ByteOrder.BIG_ENDIAN)
-            .short
-            .toInt()
-    }
-
-    private fun readUnsignedInt(
-        data: ByteArray,
-        offset: Int
-    ): Long {
-
-        return ByteBuffer
-            .wrap(data, offset, 4)
-            .order(ByteOrder.BIG_ENDIAN)
-            .int
-            .toLong() and 0xFFFFFFFFL
-    }
-
-    private fun readFloat(
-        data: ByteArray,
-        offset: Int
-    ): Float {
-
-        return ByteBuffer
-            .wrap(data, offset, 4)
-            .order(ByteOrder.BIG_ENDIAN)
-            .float
-    }
-
-    private fun readAscii(
-        data: ByteArray,
-        offset: Int,
-        length: Int
-    ): String {
-
-        if (
-            offset < 0 ||
-            offset + length >
-            data.size
-        ) {
-            return ""
-        }
-
-        return String(
-            data,
-            offset,
-            length,
-            Charsets.US_ASCII
-        ).trim()
-    }
-
-    private data class VolumeHeader(
-        val radarId: String,
-        val generatedAtMillis: Long
+    private class RadialRecord(
+        val azimuthDegrees: Float,
+        val elevationDegrees: Float,
+        val azimuthSpacingDegrees: Float,
+        val firstGateMeters: Float,
+        val gateSpacingMeters: Float,
+        val values: ShortArray
     )
 
     private class VolumeState(
         var radarId: String,
-        var radarLatitude: Double,
-        var radarLongitude: Double,
-        var radarAltitudeMeters: Double,
         val generatedAtMillis: Long
     ) {
-        val tilts =
-            linkedMapOf<Int, TiltState>()
-    }
+        var latitude = 0.0
+        var longitude = 0.0
+        var siteAmslMeters = 0.0
+        var feedhornAglMeters = 0.0
+        var hasSiteLocation = false
 
-    private class TiltState(
-        val elevationDegrees: Float
-    ) {
-        val points =
-            ArrayList<RadarPoint>()
-    }
+        var message31Count = 0
+        var compressedRadialsSkipped = 0
+        var invalidRadialsSkipped = 0
+        var inconsistentRadialsSkipped = 0
+        var truncatedBlocks = 0
 
-    private data class VolumeBlock(
-        val latitude: Double,
-        val longitude: Double,
-        val siteAmslMeters: Int,
-        val feedhornAglMeters: Int
-    )
+        private val radials = linkedMapOf<Int, MutableList<RadialRecord>>()
 
-    private class DataBlock(
-        private val data: ByteArray,
-        private val dataOffset: Int,
+        fun sweep(elevationNumber: Int): MutableList<RadialRecord> =
+            radials.getOrPut(elevationNumber) { ArrayList(720) }
 
-        val numGates: Int,
+        fun buildSweeps(): List<RadarSweep> =
+            radials.entries
+                .sortedBy { it.key }
+                .mapNotNull { (number, records) -> buildSweep(number, records) }
 
-        val firstGateKilometers: Double,
-        val gateWidthKilometers: Double,
+        private fun buildSweep(
+            elevationNumber: Int,
+            records: List<RadialRecord>
+        ): RadarSweep? {
+            if (records.isEmpty()) return null
 
-        val wordSize: Int,
-        val scale: Float,
-        val offset: Float
-    ) {
+            val reference = records
+                .groupingBy { it.firstGateMeters to it.gateSpacingMeters }
+                .eachCount()
+                .maxBy { it.value }
+                .key
 
-        fun readGate(
-            index: Int
-        ): Int {
+            val usable = records.filter {
+                it.firstGateMeters == reference.first &&
+                    it.gateSpacingMeters == reference.second
+            }
+            inconsistentRadialsSkipped += records.size - usable.size
 
-            return if (wordSize == 16) {
+            val sorted = usable.sortedBy { it.azimuthDegrees }
+            val gateCount = sorted.maxOf { it.values.size }
 
-                ByteBuffer
-                    .wrap(
-                        data,
-                        dataOffset + index * 2,
-                        2
-                    )
-                    .order(ByteOrder.BIG_ENDIAN)
-                    .short
-                    .toInt() and 0xFFFF
+            val spacing = sorted
+                .map { it.azimuthSpacingDegrees }
+                .filter { it > 0f }
+                .groupingBy { it }
+                .eachCount()
+                .maxByOrNull { it.value }
+                ?.key
+                ?: (360f / sorted.size)
 
-            } else {
+            val elevations = FloatArray(sorted.size) { sorted[it].elevationDegrees }
+            val reflectivity = ShortArray(sorted.size * gateCount) { RadarSweep.NO_DATA }
 
-                data[
-                    dataOffset + index
-                ].toInt() and 0xFF
+            sorted.forEachIndexed { radial, record ->
+                record.values.copyInto(reflectivity, radial * gateCount)
+            }
+
+            return RadarSweep(
+                elevationNumber = elevationNumber,
+                elevationDegrees = elevations.sortedArray()[elevations.size / 2],
+                firstGateMeters = reference.first,
+                gateSpacingMeters = reference.second,
+                gateCount = gateCount,
+                azimuthSpacingDegrees = spacing,
+                azimuthDegrees = FloatArray(sorted.size) { sorted[it].azimuthDegrees },
+                radialElevationDegrees = elevations,
+                reflectivityTenths = reflectivity
+            )
+        }
+
+        fun warnings(): List<String> = buildList {
+            if (compressedRadialsSkipped > 0) {
+                add("$compressedRadialsSkipped Message 31 radials used unsupported per-radial compression and were skipped")
+            }
+            if (invalidRadialsSkipped > 0) {
+                add("$invalidRadialsSkipped radials had invalid REF block headers and were skipped")
+            }
+            if (inconsistentRadialsSkipped > 0) {
+                add("$inconsistentRadialsSkipped radials had a gate layout different from their sweep and were skipped")
+            }
+            if (truncatedBlocks > 0) {
+                add("File ended inside a record; the volume may be incomplete")
             }
         }
+    }
+
+    private fun readUInt16(data: ByteArray, offset: Int): Int =
+        ((data[offset].toInt() and 0xFF) shl 8) or (data[offset + 1].toInt() and 0xFF)
+
+    private fun readInt16(data: ByteArray, offset: Int): Int =
+        readUInt16(data, offset).toShort().toInt()
+
+    private fun readInt32(data: ByteArray, offset: Int): Int =
+        ((data[offset].toInt() and 0xFF) shl 24) or
+            ((data[offset + 1].toInt() and 0xFF) shl 16) or
+            ((data[offset + 2].toInt() and 0xFF) shl 8) or
+            (data[offset + 3].toInt() and 0xFF)
+
+    private fun readUInt32(data: ByteArray, offset: Int): Long =
+        readInt32(data, offset).toLong() and 0xFFFFFFFFL
+
+    private fun readFloat(data: ByteArray, offset: Int): Float =
+        Float.fromBits(readInt32(data, offset))
+
+    private fun readAscii(data: ByteArray, offset: Int, length: Int): String {
+        if (offset < 0 || offset + length > data.size) return ""
+        return String(data, offset, length, Charsets.US_ASCII).trim { it <= ' ' }
     }
 }
