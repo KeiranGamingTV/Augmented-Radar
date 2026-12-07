@@ -178,6 +178,16 @@ class RadarRepository(
                         continue
                     }
 
+                    val stationType =
+                        properties.optString("stationType")
+
+                    if (
+                        stationType.isNotBlank() &&
+                        stationType != "WSR-88D"
+                    ) {
+                        continue
+                    }
+
                     val name =
                         properties.optString(
                             "name",
@@ -227,7 +237,7 @@ class RadarRepository(
                 "$dateString/$radarId/"
 
             val key =
-                findLatestKeyForPrefix(
+                findNewestV06Key(
                     prefix
                 )
 
@@ -239,128 +249,6 @@ class RadarRepository(
         throw IOException(
             "No recent NEXRAD volume found for $radarId"
         )
-    }
-
-    private fun findLatestKeyForPrefix(
-        prefix: String
-    ): String? {
-
-        val url =
-            NEXRAD_BUCKET +
-                "?list-type=2&prefix=" +
-                encodeQueryValue(prefix)
-
-        val request =
-            Request.Builder()
-                .url(url)
-                .header(
-                    "User-Agent",
-                    USER_AGENT
-                )
-                .build()
-
-        httpClient
-            .newCall(request)
-            .execute()
-            .use { response ->
-
-                if (!response.isSuccessful) {
-                    throw IOException(
-                        "NEXRAD listing failed: " +
-                            response.code
-                    )
-                }
-
-                val body =
-                    response.body?.byteStream()
-                        ?: return null
-
-                val parser =
-                    Xml.newPullParser()
-
-                parser.setInput(
-                    body,
-                    "UTF-8"
-                )
-
-                var latestKey: String? = null
-                var latestTimestamp: String? = null
-
-                var event =
-                    parser.eventType
-
-                while (
-                    event != XmlPullParser.END_DOCUMENT
-                ) {
-
-                    if (
-                        event ==
-                        XmlPullParser.START_TAG
-                    ) {
-
-                        when (parser.name) {
-
-                            "Key" -> {
-
-                                val key =
-                                    parser.nextText()
-
-                                if (
-                                    key.endsWith("_V06") ||
-                                    key.contains(
-                                        "_V06."
-                                    )
-                                ) {
-
-                                    if (
-                                        latestKey == null
-                                    ) {
-                                        latestKey =
-                                            key
-                                    }
-                                }
-                            }
-
-                            "LastModified" -> {
-
-                                val timestamp =
-                                    parser.nextText()
-
-                                /*
-                                 * The Key tag occurs before
-                                 * LastModified in S3 listings.
-                                 *
-                                 * We store the timestamp and
-                                 * compare once the corresponding
-                                 * key is known.
-                                 */
-                                if (
-                                    latestTimestamp == null
-                                ) {
-                                    latestTimestamp =
-                                        timestamp
-                                }
-                            }
-                        }
-                    }
-
-                    event =
-                        parser.next()
-                }
-
-                /*
-                 * The simple parser above is sufficient for
-                 * the current S3 response because keys are
-                 * lexicographically time ordered within a
-                 * radar/date prefix.
-                 *
-                 * Select the newest V06 object explicitly
-                 * below by using the filename timestamp.
-                 */
-                return findNewestV06Key(
-                    prefix
-                )
-            }
     }
 
     private fun findNewestV06Key(
