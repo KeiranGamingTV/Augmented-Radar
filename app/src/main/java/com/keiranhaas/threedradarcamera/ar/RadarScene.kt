@@ -1,23 +1,48 @@
 package com.keiranhaas.threedradarcamera.ar
 
+import android.os.SystemClock
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import com.google.ar.core.Anchor
 import com.google.ar.core.Config
 import com.google.ar.core.TrackingState
-import com.keiranhaas.threedradarcamera.model.RadarPoint
 import com.keiranhaas.threedradarcamera.model.RadarVolume
-import io.github.sceneview.SphereNode
+import com.keiranhaas.threedradarcamera.radar.RadarDisplaySettings
+import com.keiranhaas.threedradarcamera.radar.RadarMeshBuilder
+import com.keiranhaas.threedradarcamera.radar.RadarMeshData
+import io.github.sceneview.ar.ARSceneScope
 import io.github.sceneview.ar.ARSceneView
-import io.github.sceneview.math.Color
-import io.github.sceneview.math.Position
+import io.github.sceneview.ar.createARCameraNode
+import io.github.sceneview.ar.rememberARCameraNode
+import io.github.sceneview.loaders.MaterialLoader
 import io.github.sceneview.rememberEngine
 import io.github.sceneview.rememberMaterialLoader
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
+
+data class RadarMeshStatus(
+    val building: Boolean = false,
+    val mesh: RadarMeshData? = null,
+    val buildMillis: Long = 0L,
+    val error: String? = null
+)
+
+private const val CAMERA_NEAR_METERS = 0.25f
+private const val CAMERA_FAR_METERS = 700_000f
+private const val SYNTHETIC_ANCHOR_BELOW_CAMERA_METERS = 1.5
+private const val STATUS_INTERVAL_MS = 1_000L
 
 @Composable
 fun RadarScene(
@@ -25,267 +50,230 @@ fun RadarScene(
     radarVolume: RadarVolume?,
     minimumDbz: Float = 5f,
     maximumRangeMeters: Float = 230_000f,
-    onGeospatialStatusChanged: (String) -> Unit = {}
+    maximumTriangles: Int = 3_000_000,
+    hiddenElevations: Set<Int> = emptySet(),
+    depthOcclusionEnabled: Boolean = true,
+    onGeospatialStatusChanged: (String) -> Unit = {},
+    onMeshStatusChanged: (RadarMeshStatus) -> Unit = {},
+    onDepthSupportChanged: (Boolean) -> Unit = {}
 ) {
+    val engine = rememberEngine()
+    val materialLoader = rememberMaterialLoader(engine)
+    val cameraNode = rememberARCameraNode(engine) {
+        createARCameraNode(engine).apply {
+            near = CAMERA_NEAR_METERS
+            far = CAMERA_FAR_METERS
+        }
+    }
 
-    val engine =
-        rememberEngine()
+    val renderer = remember(engine, materialLoader) {
+        RadarMeshRenderer(engine, materialLoader)
+    }
+    DisposableEffect(renderer) {
+        onDispose { renderer.dispose() }
+    }
 
-    val materialLoader =
-        rememberMaterialLoader(engine)
+    val geospatialStatus by rememberUpdatedState(onGeospatialStatusChanged)
+    val meshStatus by rememberUpdatedState(onMeshStatusChanged)
+    val depthSupport by rememberUpdatedState(onDepthSupportChanged)
 
-    /*
-     * The anchor is recreated whenever a different radar
-     * volume is loaded.
-     */
+    var depthSupported by remember { mutableStateOf(false) }
+    val statusThrottle = remember { StatusThrottle() }
+
+    val settings = remember(minimumDbz, maximumRangeMeters, maximumTriangles) {
+        RadarDisplaySettings(
+            minimumDbz = minimumDbz,
+            maximumRangeMeters = maximumRangeMeters,
+            maximumTriangles = maximumTriangles
+        )
+    }
+
+    LaunchedEffect(radarVolume, settings) {
+        val volume = radarVolume
+        if (volume == null) {
+            renderer.clear()
+            meshStatus(RadarMeshStatus())
+            return@LaunchedEffect
+        }
+
+        delay(250)
+        meshStatus(RadarMeshStatus(building = true, mesh = renderer.displayedMesh))
+
+        try {
+            val started = SystemClock.elapsedRealtime()
+            val mesh = withContext(Dispatchers.Default) {
+                RadarMeshBuilder.build(volume, settings)
+            }
+            val buildMillis = SystemClock.elapsedRealtime() - started
+            renderer.show(mesh)
+            meshStatus(RadarMeshStatus(mesh = mesh, buildMillis = buildMillis))
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (exception: Exception) {
+            meshStatus(
+                RadarMeshStatus(
+                    mesh = renderer.displayedMesh,
+                    error = exception.message ?: exception.javaClass.simpleName
+                )
+            )
+        }
+    }
+
+    SideEffect {
+        renderer.setHiddenElevations(hiddenElevations)
+    }
+
     var geospatialAnchor by remember(
         radarVolume?.radarId,
-        radarVolume?.generatedAtMillis
+        radarVolume?.generatedAtMillis,
+        radarVolume?.anchorAltitudeMeters
     ) {
         mutableStateOf<Anchor?>(null)
     }
 
-val displaySettings = remember(
-    minimumDbz,
-    maximumRangeMeters
-) {
-    com.keiranhaas.threedradarcamera.radar.RadarDisplaySettings(
-        minimumDbz = minimumDbz,
-        maximumRangeMeters = maximumRangeMeters,
-        maximumPoints = 4_000
-    )
-}
-
-val renderPoints = remember(
-    radarVolume,
-    displaySettings
-) {
-    radarVolume?.let {
-        com.keiranhaas.threedradarcamera.radar.RadarPointFilter.filter(
-            volume = it,
-            settings = displaySettings
-        )
-    } ?: emptyList()
-}
-
-val reflectivityMaterials = remember(materialLoader) {
-    com.keiranhaas.threedradarcamera.radar.ReflectivityPalette.bands.map {
-        materialLoader.createColorInstance(
-            it.color,
-            unlit = true
-        )
-    }
-}
-
     ARSceneView(
         modifier = modifier.fillMaxSize(),
-
+        engine = engine,
+        materialLoader = materialLoader,
+        cameraNode = cameraNode,
         planeRenderer = false,
-
-        /*
-         * Enable Geospatial positioning.
-         */
         sessionConfiguration = { session, config ->
+            val geospatial = session.isGeospatialModeSupported(Config.GeospatialMode.ENABLED)
+            config.geospatialMode =
+                if (geospatial) Config.GeospatialMode.ENABLED else Config.GeospatialMode.DISABLED
 
-            if (
-                session.isGeospatialModeSupported(
-                    Config.GeospatialMode.ENABLED
-                )
-            ) {
-
-                config.geospatialMode =
-                    Config.GeospatialMode.ENABLED
-
-            } else {
-
-                config.geospatialMode =
-                    Config.GeospatialMode.DISABLED
-
-                onGeospatialStatusChanged(
-                    "Geospatial AR is not supported on this device"
-                )
-            }
-
+            val depth = session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
             config.depthMode =
-                if (
-                    session.isDepthModeSupported(
-                        Config.DepthMode.AUTOMATIC
-                    )
-                ) {
-                    Config.DepthMode.AUTOMATIC
-                } else {
-                    Config.DepthMode.DISABLED
-                }
+                if (depth) Config.DepthMode.AUTOMATIC else Config.DepthMode.DISABLED
+            depthSupported = depth
+            depthSupport(depth)
 
-            config.instantPlacementMode =
-                Config.InstantPlacementMode.DISABLED
+            config.planeFindingMode = Config.PlaneFindingMode.DISABLED
+            config.instantPlacementMode = Config.InstantPlacementMode.DISABLED
+            config.lightEstimationMode = Config.LightEstimationMode.DISABLED
 
-            config.lightEstimationMode =
-                Config.LightEstimationMode.ENVIRONMENTAL_HDR
+            if (!geospatial) {
+                statusThrottle.force("Geospatial AR is not supported on this device", geospatialStatus)
+            }
         },
-
-        /*
-         * ARCore updates this once per frame.
-         *
-         * We only create the geospatial anchor once.
-         * We do NOT put Compose state updates here every
-         * frame.
-         */
         onSessionUpdated = { session, _ ->
+            val volume = radarVolume ?: return@ARSceneView
+            val earth = session.earth ?: return@ARSceneView
 
-            val volume =
-                radarVolume
-                    ?: return@ARSceneView
-
-            if (geospatialAnchor != null) {
+            if (earth.trackingState != TrackingState.TRACKING) {
+                statusThrottle.post(
+                    "Waiting for Earth tracking (${earth.earthState.name.lowercase()})…",
+                    geospatialStatus
+                )
                 return@ARSceneView
             }
 
-            val earth =
-                session.earth
-                    ?: return@ARSceneView
+            val pose = earth.cameraGeospatialPose
+            val accuracy = "±%d m, heading ±%.1f°".format(
+                pose.horizontalAccuracy.roundToInt(),
+                pose.orientationYawAccuracy
+            )
 
-            if (
-                earth.trackingState !=
-                TrackingState.TRACKING
-            ) {
-
-                onGeospatialStatusChanged(
-                    "Waiting for Earth tracking…"
-                )
-
+            val existing = geospatialAnchor
+            if (existing != null) {
+                val state = if (existing.trackingState == TrackingState.TRACKING) {
+                    "Radar ${volume.radarId} anchored"
+                } else {
+                    "Radar anchor ${existing.trackingState.name.lowercase()}"
+                }
+                statusThrottle.post("$state · $accuracy", geospatialStatus)
                 return@ARSceneView
+            }
+
+            val altitude = if (volume.isSynthetic) {
+                pose.altitude - SYNTHETIC_ANCHOR_BELOW_CAMERA_METERS
+            } else {
+                volume.anchorAltitudeMeters
             }
 
             try {
-
-                /*
-                 * Identity quaternion in EUS.
-                 *
-                 * +X = East
-                 * +Y = Up
-                 * +Z = South
-                 */
-                geospatialAnchor =
-                    earth.createAnchor(
+                geospatialAnchor = earth.createAnchor(
+                    volume.radarLatitude,
+                    volume.radarLongitude,
+                    altitude,
+                    0f,
+                    0f,
+                    0f,
+                    1f
+                )
+                statusThrottle.force(
+                    "Radar ${volume.radarId} anchored at %.4f, %.4f, %.0f m · %s".format(
                         volume.radarLatitude,
                         volume.radarLongitude,
-                        volume.radarAltitudeMeters,
-                        0f,
-                        0f,
-                        0f,
-                        1f
-                    )
-
-                onGeospatialStatusChanged(
-                    "Radar anchored at " +
-                        "%.4f, %.4f".format(
-                            volume.radarLatitude,
-                            volume.radarLongitude
-                        )
+                        altitude,
+                        accuracy
+                    ),
+                    geospatialStatus
                 )
-
             } catch (exception: Exception) {
-
-                onGeospatialStatusChanged(
+                statusThrottle.post(
                     "Geospatial anchor failed: " +
-                        (
-                            exception.message
-                                ?: exception.javaClass
-                                    .simpleName
-                        )
+                        (exception.message ?: exception.javaClass.simpleName),
+                    geospatialStatus
                 )
             }
         }
     ) {
+        if (depthOcclusionEnabled && depthSupported) {
+            DepthOccluder(materialLoader)
+        }
 
-        /*
-         * All radar points are children of ONE geospatial
-         * anchor.
-         *
-         * This is critical.
-         *
-         * We do NOT create one ARCore anchor per radar gate.
-         */
         geospatialAnchor?.let { anchor ->
-
-            io.github.sceneview.AnchorNode(
-                anchor = anchor
-            ) {
-
-renderPoints.forEach { point ->
-
-    val bandIndex =
-        com.keiranhaas.threedradarcamera.radar.ReflectivityPalette
-            .bandIndex(point.reflectivityDbz)
-
-    val material =
-        reflectivityMaterials[bandIndex]
-
-    SphereNode(
-        radius = 0.06f,
-        stacks = 6,
-        slices = 6,
-        position = Position(
-            x = point.eastMeters,
-            y = point.upMeters,
-            z = -point.northMeters
-        ),
-        materialInstance = material
-    )
-}
+            AnchorNode(anchor = anchor) {
+                DisposableEffect(parentNode, renderer) {
+                    val anchorNode = parentNode
+                    anchorNode.addChildNode(renderer.root)
+                    onDispose { anchorNode.removeChildNode(renderer.root) }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun RadarPointNode(
-    point: RadarPoint,
-    weakMaterial: com.google.filament.MaterialInstance,
-    lightMaterial: com.google.filament.MaterialInstance,
-    moderateMaterial: com.google.filament.MaterialInstance,
-    strongMaterial: com.google.filament.MaterialInstance
-) {
+private fun ARSceneScope.DepthOccluder(materialLoader: MaterialLoader) {
+    val occlusionMaterial = remember(materialLoader) {
+        materialLoader.createOcclusionInstance()
+    }
+    DisposableEffect(occlusionMaterial) {
+        onDispose { runCatching { materialLoader.destroyMaterialInstance(occlusionMaterial) } }
+    }
 
-    val material =
-        when {
-
-            point.reflectivityDbz >= 50f ->
-                strongMaterial
-
-            point.reflectivityDbz >= 40f ->
-                moderateMaterial
-
-            point.reflectivityDbz >= 30f ->
-                lightMaterial
-
-            else ->
-                weakMaterial
+    val depthMesh = rememberDepthMesh(
+        refreshIntervalMs = 150L,
+        stride = 4,
+        edgeThresholdMeters = 0.3f,
+        materialInstance = occlusionMaterial,
+        builder = {
+            castShadows(false)
+            receiveShadows(false)
         }
-
-    /*
-     * ARCore Geospatial anchors use:
-     *
-     * X = East
-     * Y = Up
-     * Z = South
-     *
-     * RadarPoint stores North as positive.
-     *
-     * Therefore:
-     *
-     * SceneView Z = -North
-     */
-    SphereNode(
-        radius = 0.06f,
-        stacks = 6,
-        slices = 6,
-        position = Position(
-            x = point.eastMeters,
-            y = point.upMeters,
-            z = -point.northMeters
-        ),
-        materialInstance = material
     )
+    DepthMeshNode(node = depthMesh)
+}
+
+private class StatusThrottle {
+    private var last: String? = null
+    private var lastMillis = 0L
+
+    fun post(message: String, sink: (String) -> Unit) {
+        if (message == last) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastMillis < STATUS_INTERVAL_MS) return
+        last = message
+        lastMillis = now
+        sink(message)
+    }
+
+    fun force(message: String, sink: (String) -> Unit) {
+        if (message == last) return
+        last = message
+        lastMillis = SystemClock.elapsedRealtime()
+        sink(message)
+    }
 }
