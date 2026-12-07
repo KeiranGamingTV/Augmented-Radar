@@ -26,20 +26,17 @@ import com.keiranhaas.threedradarcamera.model.RadarPoint
 import com.keiranhaas.threedradarcamera.network.RadarRepository
 import com.keiranhaas.threedradarcamera.radar.NexradLevel2Parser
 import kotlinx.coroutines.launch
+import com.keiranhaas.threedradarcamera.radar.SyntheticRadar
 
 @Composable
-fun RadarScreen(
-    locationProvider: DeviceLocation,
-    repository: RadarRepository,
-    parser: NexradLevel2Parser
-) {
+fun RadarScreen() {
 
     val scope =
         rememberCoroutineScope()
 
     var points by remember {
-        mutableStateOf<List<RadarPoint>>(
-            emptyList()
+        mutableStateOf(
+            SyntheticRadar.create()
         )
     }
 
@@ -122,100 +119,20 @@ fun RadarScreen(
                         Arrangement.End
                 ) {
 
-                    Button(
-                        enabled = !loading,
-                        onClick = {
+Button(
+    enabled = !loading,
+    onClick = {
 
-                            scope.launch {
+        points =
+            SyntheticRadar.create()
 
-                                loading = true
-
-                                try {
-
-                                    status =
-                                        "Finding nearest radar..."
-
-                                    val position =
-                                        locationProvider
-                                            .getCurrentLocation()
-
-                                    if (position == null) {
-
-                                        status =
-                                            "Unable to determine location."
-
-                                        return@launch
-                                    }
-
-                                    val site =
-                                        repository
-                                            .findNearestRadar(
-                                                position.latitude,
-                                                position.longitude
-                                            )
-
-                                    if (site == null) {
-
-                                        status =
-                                            "No radar site found."
-
-                                        return@launch
-                                    }
-
-                                    status =
-                                        "Downloading ${site.id}..."
-
-                                    val raw =
-                                        repository
-                                            .downloadLatestVolume(
-                                                site.id
-                                            )
-
-                                    status =
-                                        "Decoding Level II..."
-
-                                    val volume =
-                                        parser.parse(
-                                            raw,
-                                            site.elevationMeters
-                                        )
-
-                                    points =
-                                        volume.tilts
-                                            .flatMap {
-                                                it.points
-                                            }
-
-                                    status =
-                                        "${site.id} • " +
-                                                "${points.size} points"
-
-                                } catch (error: Throwable) {
-
-                                    status =
-                                        error.message
-                                            ?: "Radar error"
-
-                                } finally {
-
-                                    loading = false
-                                }
-                            }
-                        }
-                    ) {
-
-                        if (loading) {
-
-                            CircularProgressIndicator(
-                                modifier =
-                                    Modifier.height(20.dp)
-                            )
-
-                        } else {
-
-                            Text("Refresh radar")
-                        }
-                    }
+        status =
+            "Synthetic radar loaded • " +
+                    "${points.size} points"
+    }
+) {
+    Text("Reload test radar")
+}
                 }
             }
         }
