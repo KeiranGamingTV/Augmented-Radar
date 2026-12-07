@@ -4,79 +4,79 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import com.keiranhaas.threedradarcamera.model.RadarPoint
+import io.github.sceneview.SphereNode
 import io.github.sceneview.ar.ARSceneView
 import io.github.sceneview.math.Color
 import io.github.sceneview.math.Position
 import io.github.sceneview.rememberEngine
 import io.github.sceneview.rememberMaterialLoader
-import com.keiranhaas.threedradarcamera.model.RadarPoint
 
 @Composable
 fun RadarScene(
     modifier: Modifier = Modifier,
     radarPoints: List<RadarPoint>
 ) {
-
     val engine = rememberEngine()
+    val materialLoader = rememberMaterialLoader(engine)
 
-    val materialLoader =
-        rememberMaterialLoader(engine)
+    /*
+     * Radar color scale.
+     *
+     * These are intentionally unlit because radar
+     * reflectivity is data visualization, not a
+     * physically lit 3D object.
+     */
+    val weakMaterial = remember(materialLoader) {
+        materialLoader.createColorInstance(
+            Color(
+                red = 0.20f,
+                green = 0.65f,
+                blue = 1.00f,
+                alpha = 0.70f
+            ),
+            unlit = true
+        )
+    }
 
-    val weakMaterial =
-        remember(materialLoader) {
-            materialLoader.createColorInstance(
-                Color(
-                    0.20f,
-                    0.65f,
-                    1.00f,
-                    0.55f
-                ),
-                unlit = true
-            )
-        }
+    val lightMaterial = remember(materialLoader) {
+        materialLoader.createColorInstance(
+            Color(
+                red = 0.20f,
+                green = 1.00f,
+                blue = 0.30f,
+                alpha = 0.75f
+            ),
+            unlit = true
+        )
+    }
 
-    val lightMaterial =
-        remember(materialLoader) {
-            materialLoader.createColorInstance(
-                Color(
-                    0.20f,
-                    1.00f,
-                    0.30f,
-                    0.60f
-                ),
-                unlit = true
-            )
-        }
+    val moderateMaterial = remember(materialLoader) {
+        materialLoader.createColorInstance(
+            Color(
+                red = 1.00f,
+                green = 0.90f,
+                blue = 0.10f,
+                alpha = 0.80f
+            ),
+            unlit = true
+        )
+    }
 
-    val moderateMaterial =
-        remember(materialLoader) {
-            materialLoader.createColorInstance(
-                Color(
-                    1.00f,
-                    0.90f,
-                    0.10f,
-                    0.65f
-                ),
-                unlit = true
-            )
-        }
-
-    val strongMaterial =
-        remember(materialLoader) {
-            materialLoader.createColorInstance(
-                Color(
-                    1.00f,
-                    0.20f,
-                    0.05f,
-                    0.75f
-                ),
-                unlit = true
-            )
-        }
+    val strongMaterial = remember(materialLoader) {
+        materialLoader.createColorInstance(
+            Color(
+                red = 1.00f,
+                green = 0.20f,
+                blue = 0.05f,
+                alpha = 0.90f
+            ),
+            unlit = true
+        )
+    }
 
     ARSceneView(
         modifier = modifier.fillMaxSize(),
-
         planeRenderer = false,
 
         sessionConfiguration = { session, config ->
@@ -101,50 +101,58 @@ fun RadarScene(
     ) {
 
         /*
-         * TEMPORARY RENDERER
+         * Keep this limit during Phase 1.
          *
-         * We intentionally limit the number of points during
-         * development. A complete NEXRAD volume can contain
-         * hundreds of thousands of gates.
+         * We deliberately do NOT create thousands of
+         * high-resolution spheres because this is only
+         * our validation renderer.
+         *
+         * The production radar renderer will eventually
+         * use MeshNode/voxel geometry instead.
          */
         radarPoints
-            .take(2500)
-            .forEachIndexed { index, point ->
+            .take(2_500)
+            .forEach { point ->
 
-                val material =
-                    when {
-                        point.reflectivityDbz >= 50f ->
-                            strongMaterial
+                val material = when {
+                    point.reflectivityDbz >= 50f ->
+                        strongMaterial
 
-                        point.reflectivityDbz >= 40f ->
-                            moderateMaterial
+                    point.reflectivityDbz >= 40f ->
+                        moderateMaterial
 
-                        point.reflectivityDbz >= 20f ->
-                            lightMaterial
+                    point.reflectivityDbz >= 30f ->
+                        lightMaterial
 
-                        else ->
-                            weakMaterial
-                    }
+                    else ->
+                        weakMaterial
+                }
 
                 /*
-                 * SceneView/ARCore:
+                 * SceneView uses:
                  *
-                 * X = east
+                 * X = right
                  * Y = up
-                 * Z = toward camera
+                 * Z = toward the viewer
                  *
-                 * Our radar model uses:
+                 * Our radar coordinates are:
                  *
-                 * X = east
-                 * Y = up
-                 * Z = north
+                 * X = East
+                 * Y = Up
+                 * Z = North
                  *
-                 * The sign is therefore inverted when entering
-                 * the SceneView coordinate system.
+                 * Therefore North is negated here so that
+                 * positive north extends away from the camera
+                 * in the initial AR view.
+                 *
+                 * This is only a temporary local visualization.
+                 * Phase 2 will replace this with the proper
+                 * Geospatial coordinate transformation.
                  */
-
-                io.github.sceneview.SphereNode(
-                    radius = 0.035f,
+                SphereNode(
+                    radius = 0.06f,
+                    stacks = 8,
+                    slices = 8,
                     position = Position(
                         x = point.eastMeters,
                         y = point.upMeters,
