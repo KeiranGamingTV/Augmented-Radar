@@ -1,8 +1,10 @@
 package com.keiranhaas.threedradarcamera.ui
 
 import android.Manifest
-import android.content.Context
 import android.content.pm.PackageManager
+import android.location.Location
+import android.os.Build
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,9 +12,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -27,132 +34,133 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.keiranhaas.threedradarcamera.ar.RadarMeshStatus
 import com.keiranhaas.threedradarcamera.ar.RadarScene
 import com.keiranhaas.threedradarcamera.location.DeviceLocation
+import com.keiranhaas.threedradarcamera.location.GeoidCorrection
 import com.keiranhaas.threedradarcamera.model.RadarVolume
 import com.keiranhaas.threedradarcamera.network.RadarRepository
+import com.keiranhaas.threedradarcamera.radar.SyntheticRadar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import androidx.compose.material3.Slider
-import androidx.compose.ui.unit.dp
 
 @Composable
 fun RadarScreen() {
 
-    val context =
-        LocalContext.current
+    val context = LocalContext.current
+    val appContext = context.applicationContext
+    val repository = remember { RadarRepository() }
+    val scope = rememberCoroutineScope()
 
-    val repository =
-        remember {
-            RadarRepository()
+    var radarVolume by remember { mutableStateOf<RadarVolume?>(null) }
+    var loading by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("Locating nearest radar…") }
+    var geospatialStatus by remember { mutableStateOf("Waiting for ARCore…") }
+    var meshStatus by remember { mutableStateOf(RadarMeshStatus()) }
+
+    var minimumDbz by remember { mutableStateOf(5f) }
+    var maximumRangeKm by remember { mutableStateOf(230f) }
+    var hiddenElevations by remember { mutableStateOf(emptySet<Int>()) }
+    var depthSupported by remember { mutableStateOf(false) }
+    var depthOcclusionEnabled by remember { mutableStateOf(true) }
+
+    fun hasLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+
+    fun describe(volume: RadarVolume): String {
+        val altitude = when {
+            volume.isSynthetic -> "anchored below camera"
+            volume.geoidCorrected -> "geoid corrected"
+            else -> "no geoid correction (±30 m vertical)"
         }
-
-    val scope =
-        rememberCoroutineScope()
-
-    var radarVolume by remember {
-        mutableStateOf<RadarVolume?>(null)
-    }
-
-    var loading by remember {
-        mutableStateOf(false)
-    }
-
-    var status by remember {
-        mutableStateOf(
-            "Locating nearest radar…"
-        )
-    }
-
-var minimumDbz by remember {
-    mutableStateOf(5f)
-}
-
-var maximumRangeKm by remember {
-    mutableStateOf(230f)
-}
-
-    var geospatialStatus by remember {
-        mutableStateOf(
-            "Waiting for ARCore…"
-        )
+        val warnings = if (volume.parserWarnings.isEmpty()) {
+            ""
+        } else {
+            " • ${volume.parserWarnings.size} parser warnings"
+        }
+        val label = if (volume.isSynthetic) "SYNTHETIC TEST DATA" else volume.radarId
+        return "$label • ${volume.pointCount} gates • ${volume.sweeps.size} sweeps • $altitude$warnings"
     }
 
     fun loadRadar() {
-
-        if (loading) {
-            return
-        }
-
-        if (
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.ACCESS_FINE_LOCATION
-            ) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-
-            status =
-                "Precise location permission is required"
-
+        if (loading) return
+        if (!hasLocationPermission()) {
+            status = "Precise location permission is required"
             return
         }
 
         loading = true
-
-        status =
-            "Finding nearest NEXRAD radar…"
+        status = "Finding nearest NEXRAD radar…"
 
         scope.launch {
-
             try {
-
-                val location =
-                    withContext(Dispatchers.IO) {
-                        DeviceLocation
-                            .getCurrentLocation(
-                                context
-                            )
-                    }
-
+                val location = withContext(Dispatchers.IO) {
+                    DeviceLocation.getCurrentLocation(context)
+                }
                 if (location == null) {
-
-                    status =
-                        "Unable to determine device location"
-
+                    status = "Unable to determine device location"
                     return@launch
                 }
 
-                status =
-                    "Downloading latest radar volume…"
+                status = "Downloading latest radar volume…"
+                val parsed = repository.loadNearestRadarVolume(location)
 
-                val volume =
-                    repository
-                        .loadNearestRadarVolume(
-                            location
-                        )
+                status = "Correcting radar altitude…"
+                val volume = withContext(Dispatchers.IO) {
+                    GeoidCorrection.correctVolume(appContext, parsed)
+                }
 
-                radarVolume =
-                    volume
-
-                status =
-                    "${volume.radarId} loaded • " +
-                        "${volume.pointCount} points • " +
-                        "${volume.tilts.size} tilts"
-
+                hiddenElevations = emptySet()
+                radarVolume = volume
+                status = describe(volume)
             } catch (exception: Exception) {
-
-                status =
-                    "Radar error: " +
-                        (
-                            exception.message
-                                ?: exception.javaClass
-                                    .simpleName
-                        )
-
+                status = "Radar error: " + (exception.message ?: exception.javaClass.simpleName)
             } finally {
+                loading = false
+            }
+        }
+    }
 
+    fun loadSynthetic() {
+        if (loading) return
+        if (!hasLocationPermission()) {
+            status = "Precise location permission is required"
+            return
+        }
+
+        loading = true
+        status = "Building synthetic test volume…"
+
+        scope.launch {
+            try {
+                val location = withContext(Dispatchers.IO) {
+                    DeviceLocation.getCurrentLocation(context)
+                }
+                if (location == null) {
+                    status = "Unable to determine device location"
+                    return@launch
+                }
+
+                val volume = withContext(Dispatchers.Default) {
+                    SyntheticRadar.create(
+                        latitude = location.latitude,
+                        longitude = location.longitude,
+                        groundAltitudeMeters = mslAltitude(location),
+                        anchorAltitudeMeters = location.altitude,
+                        altitudeIsEllipsoidal = true
+                    )
+                }
+
+                hiddenElevations = emptySet()
+                radarVolume = volume
+                status = describe(volume)
+            } catch (exception: Exception) {
+                status = "Synthetic error: " + (exception.message ?: exception.javaClass.simpleName)
+            } finally {
                 loading = false
             }
         }
@@ -162,85 +170,61 @@ var maximumRangeKm by remember {
         loadRadar()
     }
 
-    Box(
-        modifier = Modifier.fillMaxSize()
-    ) {
+    Box(modifier = Modifier.fillMaxSize()) {
 
-RadarScene(
-    modifier = Modifier.fillMaxSize(),
-    radarVolume = radarVolume,
-    minimumDbz = minimumDbz,
-    maximumRangeMeters = maximumRangeKm * 1_000f,
-    onGeospatialStatusChanged = {
-        geospatialStatus = it
-    }
-)
+        RadarScene(
+            modifier = Modifier.fillMaxSize(),
+            radarVolume = radarVolume,
+            minimumDbz = minimumDbz,
+            maximumRangeMeters = maximumRangeKm * 1_000f,
+            hiddenElevations = hiddenElevations,
+            depthOcclusionEnabled = depthOcclusionEnabled,
+            onGeospatialStatusChanged = { geospatialStatus = it },
+            onMeshStatusChanged = { meshStatus = it },
+            onDepthSupportChanged = { depthSupported = it }
+        )
 
         Surface(
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(
-                    top = 24.dp,
-                    start = 16.dp,
-                    end = 16.dp
-                ),
-            color =
-                Color.Black.copy(
-                    alpha = 0.72f
-                ),
+                .padding(top = 24.dp, start = 16.dp, end = 16.dp),
+            color = Color.Black.copy(alpha = 0.72f),
             tonalElevation = 4.dp
         ) {
-
             Column(
-                modifier =
-                    Modifier.padding(12.dp),
-                verticalArrangement =
-                    Arrangement.spacedBy(6.dp)
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-
                 Text(
                     text = "AUGMENTED RADAR",
-                    style =
-                        MaterialTheme.typography
-                            .titleMedium,
+                    style = MaterialTheme.typography.titleMedium,
                     color = Color.White
                 )
-
                 Text(
                     text = status,
-                    style =
-                        MaterialTheme.typography
-                            .bodySmall,
+                    style = MaterialTheme.typography.bodySmall,
                     color = Color.White
                 )
-
                 Text(
                     text = geospatialStatus,
-                    style =
-                        MaterialTheme.typography
-                            .bodySmall,
-                    color =
-                        Color.White.copy(
-                            alpha = 0.80f
-                        )
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White.copy(alpha = 0.80f)
                 )
-
+                Text(
+                    text = meshSummary(meshStatus),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White.copy(alpha = 0.80f)
+                )
                 radarVolume?.let { volume ->
-
                     Text(
-                        text =
-                            "${volume.radarId} • " +
-                                "%.4f, %.4f".format(
-                                    volume.radarLatitude,
-                                    volume.radarLongitude
-                                ),
-                        style =
-                            MaterialTheme.typography
-                                .labelSmall,
-                        color =
-                            Color.White.copy(
-                                alpha = 0.70f
-                            )
+                        text = "${volume.radarId} • " +
+                            "%.4f, %.4f • anchor %.0f m".format(
+                                volume.radarLatitude,
+                                volume.radarLongitude,
+                                volume.anchorAltitudeMeters
+                            ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White.copy(alpha = 0.70f)
                     )
                 }
             }
@@ -251,61 +235,120 @@ RadarScene(
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .padding(16.dp),
-            color =
-                Color.Black.copy(
-                    alpha = 0.72f
-                )
+            color = Color.Black.copy(alpha = 0.72f)
         ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val layers = meshStatus.mesh?.layers.orEmpty()
+                if (layers.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        layers.forEach { layer ->
+                            val visible = layer.elevationNumber !in hiddenElevations
+                            FilterChip(
+                                selected = layer.rendered && visible,
+                                enabled = layer.rendered,
+                                onClick = {
+                                    hiddenElevations = if (visible) {
+                                        hiddenElevations + layer.elevationNumber
+                                    } else {
+                                        hiddenElevations - layer.elevationNumber
+                                    }
+                                },
+                                label = { Text("%.1f°".format(layer.elevationDegrees)) }
+                            )
+                        }
+                    }
+                }
 
-Column(
-    modifier = Modifier
-        .fillMaxWidth()
-        .padding(12.dp),
-    verticalArrangement = Arrangement.spacedBy(8.dp)
-) {
+                Text(
+                    text = "Minimum reflectivity: ${minimumDbz.toInt()} dBZ",
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Slider(
+                    value = minimumDbz,
+                    onValueChange = { minimumDbz = it },
+                    valueRange = 5f..60f,
+                    steps = 10
+                )
 
-    Text(
-        text = "Minimum reflectivity: ${minimumDbz.toInt()} dBZ",
-        color = Color.White,
-        style = MaterialTheme.typography.bodySmall
-    )
+                Text(
+                    text = "Maximum range: ${maximumRangeKm.toInt()} km",
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Slider(
+                    value = maximumRangeKm,
+                    onValueChange = { maximumRangeKm = it },
+                    valueRange = 25f..230f,
+                    steps = 40
+                )
 
-    Slider(
-        value = minimumDbz,
-        onValueChange = {
-            minimumDbz = it
-        },
-        valueRange = 0f..60f,
-        steps = 11
-    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = if (depthSupported) {
+                            "Depth occlusion"
+                        } else {
+                            "Depth occlusion (not supported)"
+                        },
+                        color = Color.White,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = depthOcclusionEnabled && depthSupported,
+                        enabled = depthSupported,
+                        onCheckedChange = { depthOcclusionEnabled = it }
+                    )
+                }
 
-    Text(
-        text = "Maximum range: ${maximumRangeKm.toInt()} km",
-        color = Color.White,
-        style = MaterialTheme.typography.bodySmall
-    )
-
-    Slider(
-        value = maximumRangeKm,
-        onValueChange = {
-            maximumRangeKm = it
-        },
-        valueRange = 25f..230f,
-        steps = 40
-    )
-
-    Button(
-        enabled = !loading,
-        modifier = Modifier.fillMaxWidth(),
-        onClick = {
-            loadRadar()
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        enabled = !loading,
+                        modifier = Modifier.weight(1f),
+                        onClick = { loadRadar() }
+                    ) {
+                        Text(if (loading) "Loading…" else "Reload Radar")
+                    }
+                    OutlinedButton(
+                        enabled = !loading,
+                        modifier = Modifier.weight(1f),
+                        onClick = { loadSynthetic() }
+                    ) {
+                        Text("Test Volume")
+                    }
+                }
+            }
         }
-    ) {
-        Text(
-            if (loading) "Loading…" else "Reload Radar"
-        )
     }
 }
-        }
+
+private fun meshSummary(meshStatus: RadarMeshStatus): String {
+    meshStatus.error?.let { return "Mesh error: $it" }
+    val mesh = meshStatus.mesh ?: return if (meshStatus.building) "Building mesh…" else "No mesh"
+    val drawn = mesh.layers.count { it.rendered }
+    val building = if (meshStatus.building) " • rebuilding…" else ""
+    val omitted = mesh.omittedElevationNumbers
+    val omittedText = if (omitted.isEmpty()) {
+        ""
+    } else {
+        " • ${omitted.size} upper tilts omitted (triangle budget)"
     }
+    return "$drawn/${mesh.layers.size} tilts • " +
+        "%,d triangles • %d ms".format(mesh.triangleCount, meshStatus.buildMillis) +
+        omittedText + building
+}
+
+private fun mslAltitude(location: Location): Double {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && location.hasMslAltitude()) {
+        return location.mslAltitudeMeters
+    }
+    return location.altitude
 }
