@@ -23,6 +23,8 @@ import io.github.sceneview.rememberMaterialLoader
 fun RadarScene(
     modifier: Modifier = Modifier,
     radarVolume: RadarVolume?,
+    minimumDbz: Float = 5f,
+    maximumRangeMeters: Float = 230_000f,
     onGeospatialStatusChanged: (String) -> Unit = {}
 ) {
 
@@ -43,95 +45,37 @@ fun RadarScene(
         mutableStateOf<Anchor?>(null)
     }
 
-    val weakMaterial =
-        remember(materialLoader) {
-            materialLoader.createColorInstance(
-                Color(
-                    0.20f,
-                    0.65f,
-                    1.00f,
-                    0.70f
-                ),
-                unlit = true
-            )
-        }
+val displaySettings = remember(
+    minimumDbz,
+    maximumRangeMeters
+) {
+    com.keiranhaas.threedradarcamera.radar.RadarDisplaySettings(
+        minimumDbz = minimumDbz,
+        maximumRangeMeters = maximumRangeMeters,
+        maximumPoints = 4_000
+    )
+}
 
-    val lightMaterial =
-        remember(materialLoader) {
-            materialLoader.createColorInstance(
-                Color(
-                    0.20f,
-                    1.00f,
-                    0.30f,
-                    0.75f
-                ),
-                unlit = true
-            )
-        }
+val renderPoints = remember(
+    radarVolume,
+    displaySettings
+) {
+    radarVolume?.let {
+        com.keiranhaas.threedradarcamera.radar.RadarPointFilter.filter(
+            volume = it,
+            settings = displaySettings
+        )
+    } ?: emptyList()
+}
 
-    val moderateMaterial =
-        remember(materialLoader) {
-            materialLoader.createColorInstance(
-                Color(
-                    1.00f,
-                    0.90f,
-                    0.10f,
-                    0.80f
-                ),
-                unlit = true
-            )
-        }
-
-    val strongMaterial =
-        remember(materialLoader) {
-            materialLoader.createColorInstance(
-                Color(
-                    1.00f,
-                    0.20f,
-                    0.05f,
-                    0.90f
-                ),
-                unlit = true
-            )
-        }
-
-    /*
-     * Phase 3 is still a diagnostic renderer.
-     *
-     * We deliberately cap the number of rendered points.
-     * The production volume renderer arrives in Phase 4/5.
-     */
-    val renderPoints =
-        remember(
-            radarVolume?.radarId,
-            radarVolume?.generatedAtMillis
-        ) {
-
-            val source =
-                radarVolume
-                    ?.allPoints
-                    ?.filter {
-                        it.reflectivityDbz >= 5f &&
-                            it.rangeMeters <= 230_000f
-                    }
-                    ?: emptyList()
-
-            if (source.size <= 4_000) {
-                source
-            } else {
-
-                val stride =
-                    (
-                        source.size / 4_000
-                    ).coerceAtLeast(1)
-
-                source
-                    .filterIndexed { index, _ ->
-                        index % stride == 0
-                    }
-                    .take(4_000)
-            }
-        }
+val reflectivityMaterials = remember(materialLoader) {
+    com.keiranhaas.threedradarcamera.radar.ReflectivityPalette.bands.map {
+        materialLoader.createColorInstance(
+            it.color,
+            unlit = true
+        )
+    }
+}
 
     ARSceneView(
         modifier = modifier.fillMaxSize(),
@@ -269,16 +213,27 @@ fun RadarScene(
                 anchor = anchor
             ) {
 
-                renderPoints.forEach { point ->
+renderPoints.forEach { point ->
 
-                    RadarPointNode(
-                        point = point,
-                        weakMaterial = weakMaterial,
-                        lightMaterial = lightMaterial,
-                        moderateMaterial = moderateMaterial,
-                        strongMaterial = strongMaterial
-                    )
-                }
+    val bandIndex =
+        com.keiranhaas.threedradarcamera.radar.ReflectivityPalette
+            .bandIndex(point.reflectivityDbz)
+
+    val material =
+        reflectivityMaterials[bandIndex]
+
+    SphereNode(
+        radius = 0.06f,
+        stacks = 6,
+        slices = 6,
+        position = Position(
+            x = point.eastMeters,
+            y = point.upMeters,
+            z = -point.northMeters
+        ),
+        materialInstance = material
+    )
+}
             }
         }
     }
