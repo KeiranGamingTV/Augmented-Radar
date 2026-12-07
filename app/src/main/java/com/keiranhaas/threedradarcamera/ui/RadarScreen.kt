@@ -34,6 +34,8 @@ import com.keiranhaas.threedradarcamera.network.RadarRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.material3.Slider
+import androidx.compose.ui.unit.dp
 
 @Composable
 fun RadarScreen() {
@@ -62,6 +64,14 @@ fun RadarScreen() {
             "Locating nearest radar…"
         )
     }
+
+var minimumDbz by remember {
+    mutableStateOf(5f)
+}
+
+var maximumRangeKm by remember {
+    mutableStateOf(230f)
+}
 
     var geospatialStatus by remember {
         mutableStateOf(
@@ -156,13 +166,15 @@ fun RadarScreen() {
         modifier = Modifier.fillMaxSize()
     ) {
 
-        RadarScene(
-            modifier = Modifier.fillMaxSize(),
-            radarVolume = radarVolume,
-            onGeospatialStatusChanged = {
-                geospatialStatus = it
-            }
-        )
+RadarScene(
+    modifier = Modifier.fillMaxSize(),
+    radarVolume = radarVolume,
+    minimumDbz = minimumDbz,
+    maximumRangeMeters = maximumRangeKm * 1_000f,
+    onGeospatialStatusChanged = {
+        geospatialStatus = it
+    }
+)
 
         Surface(
             modifier = Modifier
@@ -245,31 +257,55 @@ fun RadarScreen() {
                 )
         ) {
 
-            Row(
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(12.dp),
-                horizontalArrangement =
-                    Arrangement.Center
-            ) {
+Column(
+    modifier = Modifier
+        .fillMaxWidth()
+        .padding(12.dp),
+    verticalArrangement = Arrangement.spacedBy(8.dp)
+) {
 
-                Button(
-                    enabled = !loading,
-                    onClick = {
-                        loadRadar()
-                    }
-                ) {
+    Text(
+        text = "Minimum reflectivity: ${minimumDbz.toInt()} dBZ",
+        color = Color.White,
+        style = MaterialTheme.typography.bodySmall
+    )
 
-                    Text(
-                        if (loading) {
-                            "Loading…"
-                        } else {
-                            "Reload Radar"
-                        }
-                    )
-                }
-            }
+    Slider(
+        value = minimumDbz,
+        onValueChange = {
+            minimumDbz = it
+        },
+        valueRange = 0f..60f,
+        steps = 11
+    )
+
+    Text(
+        text = "Maximum range: ${maximumRangeKm.toInt()} km",
+        color = Color.White,
+        style = MaterialTheme.typography.bodySmall
+    )
+
+    Slider(
+        value = maximumRangeKm,
+        onValueChange = {
+            maximumRangeKm = it
+        },
+        valueRange = 25f..230f,
+        steps = 40
+    )
+
+    Button(
+        enabled = !loading,
+        modifier = Modifier.fillMaxWidth(),
+        onClick = {
+            loadRadar()
+        }
+    ) {
+        Text(
+            if (loading) "Loading…" else "Reload Radar"
+        )
+    }
+}
         }
     }
 }
