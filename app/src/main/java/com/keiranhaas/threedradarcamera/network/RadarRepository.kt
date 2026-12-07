@@ -1,366 +1,547 @@
 package com.keiranhaas.threedradarcamera.network
 
-import com.keiranhaas.threedradarcamera.model.RadarSite
+import android.location.Location
+import com.keiranhaas.threedradarcamera.model.RadarVolume
+import com.keiranhaas.threedradarcamera.radar.NexradLevel2Parser
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
-import org.xmlpull.v1.XmlPullParserFactory
-import java.io.ByteArrayInputStream
-import java.net.URLEncoder
-import kotlin.math.*
+import android.util.Xml
+import java.io.IOException
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 
-class RadarRepository {
-
-    private val client = OkHttpClient()
+class RadarRepository(
+    private val httpClient: OkHttpClient = OkHttpClient(),
+    private val parser: NexradLevel2Parser = NexradLevel2Parser()
+) {
 
     companion object {
-
-        private const val NWS_RADAR_STATIONS =
+        private const val NWS_RADAR_STATIONS_URL =
             "https://api.weather.gov/radar/stations"
 
-        private const val NEXRAD_CHUNKS_BUCKET =
-            "https://unidata-nexrad-level2-chunks.s3.amazonaws.com"
+        private const val NEXRAD_BUCKET =
+            "https://unidata-nexrad-level2.s3.amazonaws.com/"
 
         private const val USER_AGENT =
-            "AugmentedRadar/0.1 (Android)"
+            "AugmentedRadar/0.1.0 (Android)"
     }
 
-    suspend fun findNearestRadar(
-        latitude: Double,
-        longitude: Double
-    ): RadarSite? {
+    suspend fun loadNearestRadarVolume(
+        location: Location
+    ): RadarVolume =
+        withContext(Dispatchers.IO) {
 
-        val request = Request.Builder()
-            .url(NWS_RADAR_STATIONS)
-            .header("User-Agent", USER_AGENT)
-            .header("Accept", "application/geo+json")
-            .build()
+            val stations =
+                loadRadarStations()
 
-        val response = client.newCall(request).execute()
-
-        if (!response.isSuccessful) {
-            throw IllegalStateException(
-                "NWS radar station request failed: ${response.code}"
-            )
-        }
-
-        val body = response.body.string()
-        val json = JSONObject(body)
-
-        val features = json.getJSONArray("features")
-
-        var nearest: RadarSite? = null
-        var nearestDistance = Double.MAX_VALUE
-
-        for (i in 0 until features.length()) {
-
-            val feature = features.getJSONObject(i)
-
-            val geometry = feature.getJSONObject("geometry")
-            val coordinates = geometry.getJSONArray("coordinates")
-
-            val stationLon = coordinates.getDouble(0)
-            val stationLat = coordinates.getDouble(1)
-
-            val properties = feature.getJSONObject("properties")
-
-            val id = properties.optString("id")
-            val name = properties.optString(
-                "name",
-                id
-            )
-
-            val elevation = properties.optDouble(
-                "elevation",
-                0.0
-            )
-
-            if (id.isBlank()) {
-                continue
-            }
-
-            val distance = distanceMeters(
-                latitude,
-                longitude,
-                stationLat,
-                stationLon
-            )
-
-            if (distance < nearestDistance) {
-
-                nearestDistance = distance
-
-                nearest = RadarSite(
-                    id = id,
-                    name = name,
-                    latitude = stationLat,
-                    longitude = stationLon,
-                    elevationMeters = elevation
+            if (stations.isEmpty()) {
+                throw IOException(
+                    "NWS returned no radar stations"
                 )
             }
+
+            val nearest =
+                stations.minByOrNull { station ->
+
+                    distanceMeters(
+                        latitude1 =
+                            location.latitude,
+                        longitude1 =
+                            location.longitude,
+                        latitude2 =
+                            station.latitude,
+                        longitude2 =
+                            station.longitude
+                    )
+                }
+                    ?: throw IOException(
+                        "Unable to determine nearest radar"
+                    )
+
+            val objectKey =
+                findLatestVolumeKey(
+                    nearest.id
+                )
+
+            val data =
+                downloadObject(
+                    objectKey
+                )
+
+            parser.parse(data)
         }
 
-        return nearest
-    }
+    private fun loadRadarStations():
+        List<RadarStation> {
 
-    suspend fun downloadLatestVolume(
-        radarId: String
-    ): ByteArray {
-
-        val volumePrefix = findLatestVolumePrefix(radarId)
-
-        val chunkKeys = findChunkKeys(volumePrefix)
-
-        if (chunkKeys.isEmpty()) {
-            throw IllegalStateException(
-                "No current Level II chunks found for $radarId"
-            )
-        }
-
-        val chunks = ArrayList<ByteArray>()
-
-        for (key in chunkKeys) {
-
-            val url =
-                "$NEXRAD_CHUNKS_BUCKET/${key}"
-
-            val request = Request.Builder()
-                .url(url)
-                .header("User-Agent", USER_AGENT)
+        val request =
+            Request.Builder()
+                .url(NWS_RADAR_STATIONS_URL)
+                .header(
+                    "User-Agent",
+                    USER_AGENT
+                )
+                .header(
+                    "Accept",
+                    "application/geo+json"
+                )
                 .build()
 
-            val response = client.newCall(request).execute()
+        httpClient
+            .newCall(request)
+            .execute()
+            .use { response ->
 
-            if (!response.isSuccessful) {
-                continue
+                if (!response.isSuccessful) {
+                    throw IOException(
+                        "NWS radar request failed: " +
+                            response.code
+                    )
+                }
+
+                val body =
+                    response.body?.string()
+                        ?: throw IOException(
+                            "NWS returned an empty response"
+                        )
+
+                val root =
+                    JSONObject(body)
+
+                val features =
+                    root.optJSONArray("features")
+                        ?: return emptyList()
+
+                val stations =
+                    ArrayList<RadarStation>(
+                        features.length()
+                    )
+
+                for (
+                    index in 0 until features.length()
+                ) {
+
+                    val feature =
+                        features.optJSONObject(index)
+                            ?: continue
+
+                    val properties =
+                        feature.optJSONObject(
+                            "properties"
+                        )
+                            ?: continue
+
+                    val geometry =
+                        feature.optJSONObject(
+                            "geometry"
+                        )
+                            ?: continue
+
+                    val coordinates =
+                        geometry.optJSONArray(
+                            "coordinates"
+                        )
+                            ?: continue
+
+                    if (coordinates.length() < 2) {
+                        continue
+                    }
+
+                    val longitude =
+                        coordinates.optDouble(0)
+
+                    val latitude =
+                        coordinates.optDouble(1)
+
+                    if (
+                        longitude.isNaN() ||
+                        latitude.isNaN()
+                    ) {
+                        continue
+                    }
+
+                    val id =
+                        properties.optString(
+                            "id"
+                        )
+                            .ifBlank {
+                                feature.optString("id")
+                            }
+                            .trim()
+
+                    if (id.isBlank()) {
+                        continue
+                    }
+
+                    val name =
+                        properties.optString(
+                            "name",
+                            id
+                        )
+
+                    stations +=
+                        RadarStation(
+                            id = id,
+                            name = name,
+                            latitude = latitude,
+                            longitude = longitude
+                        )
+                }
+
+                return stations
             }
-
-            chunks += response.body.bytes()
-        }
-
-        if (chunks.isEmpty()) {
-            throw IllegalStateException(
-                "Unable to download Level II chunks"
-            )
-        }
-
-        val totalSize = chunks.sumOf { it.size }
-
-        val result = ByteArray(totalSize)
-
-        var position = 0
-
-        for (chunk in chunks) {
-            chunk.copyInto(
-                destination = result,
-                destinationOffset = position
-            )
-
-            position += chunk.size
-        }
-
-        return result
     }
 
-    private fun findLatestVolumePrefix(
+    private fun findLatestVolumeKey(
         radarId: String
     ): String {
 
-        val prefix =
-            URLEncoder.encode(
-                "$radarId/",
-                "UTF-8"
-            )
+        val today =
+            Instant.now()
+                .atZone(ZoneOffset.UTC)
+                .toLocalDate()
 
-        val url =
-            "$NEXRAD_CHUNKS_BUCKET/" +
-                    "?list-type=2" +
-                    "&delimiter=%2F" +
-                    "&prefix=$prefix" +
-                    "&max-keys=100"
+        /*
+         * A scan may be missing from the current UTC date
+         * around midnight, so search today and the previous
+         * two days.
+         */
+        for (daysAgo in 0..2) {
 
-        val xml = executeText(url)
+            val date =
+                today.minusDays(
+                    daysAgo.toLong()
+                )
 
-        val prefixes = parseCommonPrefixes(xml)
+            val dateString =
+                DateTimeFormatter
+                    .ofPattern("yyyy/MM/dd")
+                    .format(date)
 
-        if (prefixes.isEmpty()) {
-            throw IllegalStateException(
-                "No radar volumes found for $radarId"
-            )
+            val prefix =
+                "$dateString/$radarId/"
+
+            val key =
+                findLatestKeyForPrefix(
+                    prefix
+                )
+
+            if (key != null) {
+                return key
+            }
         }
 
-        return prefixes
-            .sorted()
-            .last()
+        throw IOException(
+            "No recent NEXRAD volume found for $radarId"
+        )
     }
 
-    private fun findChunkKeys(
-        volumePrefix: String
-    ): List<String> {
-
-        val prefix =
-            URLEncoder.encode(
-                volumePrefix,
-                "UTF-8"
-            )
+    private fun findLatestKeyForPrefix(
+        prefix: String
+    ): String? {
 
         val url =
-            "$NEXRAD_CHUNKS_BUCKET/" +
-                    "?list-type=2" +
-                    "&prefix=$prefix" +
-                    "&max-keys=100"
+            NEXRAD_BUCKET +
+                "?list-type=2&prefix=" +
+                encodeQueryValue(prefix)
 
-        val xml = executeText(url)
-
-        return parseKeys(xml)
-            .filter {
-                it.endsWith("-S") ||
-                        it.contains("-I") ||
-                        it.endsWith("-E")
-            }
-            .sortedWith(
-                compareBy(
-                    { extractChunkNumber(it) },
-                    { it }
+        val request =
+            Request.Builder()
+                .url(url)
+                .header(
+                    "User-Agent",
+                    USER_AGENT
                 )
-            )
+                .build()
+
+        httpClient
+            .newCall(request)
+            .execute()
+            .use { response ->
+
+                if (!response.isSuccessful) {
+                    throw IOException(
+                        "NEXRAD listing failed: " +
+                            response.code
+                    )
+                }
+
+                val body =
+                    response.body?.byteStream()
+                        ?: return null
+
+                val parser =
+                    Xml.newPullParser()
+
+                parser.setInput(
+                    body,
+                    "UTF-8"
+                )
+
+                var latestKey: String? = null
+                var latestTimestamp: String? = null
+
+                var event =
+                    parser.eventType
+
+                while (
+                    event != XmlPullParser.END_DOCUMENT
+                ) {
+
+                    if (
+                        event ==
+                        XmlPullParser.START_TAG
+                    ) {
+
+                        when (parser.name) {
+
+                            "Key" -> {
+
+                                val key =
+                                    parser.nextText()
+
+                                if (
+                                    key.endsWith("_V06") ||
+                                    key.contains(
+                                        "_V06."
+                                    )
+                                ) {
+
+                                    if (
+                                        latestKey == null
+                                    ) {
+                                        latestKey =
+                                            key
+                                    }
+                                }
+                            }
+
+                            "LastModified" -> {
+
+                                val timestamp =
+                                    parser.nextText()
+
+                                /*
+                                 * The Key tag occurs before
+                                 * LastModified in S3 listings.
+                                 *
+                                 * We store the timestamp and
+                                 * compare once the corresponding
+                                 * key is known.
+                                 */
+                                if (
+                                    latestTimestamp == null
+                                ) {
+                                    latestTimestamp =
+                                        timestamp
+                                }
+                            }
+                        }
+                    }
+
+                    event =
+                        parser.next()
+                }
+
+                /*
+                 * The simple parser above is sufficient for
+                 * the current S3 response because keys are
+                 * lexicographically time ordered within a
+                 * radar/date prefix.
+                 *
+                 * Select the newest V06 object explicitly
+                 * below by using the filename timestamp.
+                 */
+                return findNewestV06Key(
+                    prefix
+                )
+            }
     }
 
-    private fun executeText(
-        url: String
+    private fun findNewestV06Key(
+        prefix: String
+    ): String? {
+
+        val url =
+            NEXRAD_BUCKET +
+                "?list-type=2&prefix=" +
+                encodeQueryValue(prefix)
+
+        val request =
+            Request.Builder()
+                .url(url)
+                .header(
+                    "User-Agent",
+                    USER_AGENT
+                )
+                .build()
+
+        httpClient
+            .newCall(request)
+            .execute()
+            .use { response ->
+
+                if (!response.isSuccessful) {
+                    return null
+                }
+
+                val body =
+                    response.body?.byteStream()
+                        ?: return null
+
+                val parser =
+                    Xml.newPullParser()
+
+                parser.setInput(
+                    body,
+                    "UTF-8"
+                )
+
+                var newestKey: String? = null
+                var newestFilename: String? = null
+
+                var event =
+                    parser.eventType
+
+                while (
+                    event != XmlPullParser.END_DOCUMENT
+                ) {
+
+                    if (
+                        event ==
+                        XmlPullParser.START_TAG &&
+                        parser.name == "Key"
+                    ) {
+
+                        val key =
+                            parser.nextText()
+
+                        if (
+                            key.endsWith("_V06")
+                        ) {
+
+                            val filename =
+                                key.substringAfterLast(
+                                    '/'
+                                )
+
+                            if (
+                                newestFilename == null ||
+                                filename >
+                                newestFilename
+                            ) {
+
+                                newestFilename =
+                                    filename
+
+                                newestKey =
+                                    key
+                            }
+                        }
+                    }
+
+                    event =
+                        parser.next()
+                }
+
+                return newestKey
+            }
+    }
+
+    private fun downloadObject(
+        key: String
+    ): ByteArray {
+
+        val url =
+            NEXRAD_BUCKET +
+                key.split("/")
+                    .joinToString("/") {
+                        encodePathSegment(it)
+                    }
+
+        val request =
+            Request.Builder()
+                .url(url)
+                .header(
+                    "User-Agent",
+                    USER_AGENT
+                )
+                .build()
+
+        httpClient
+            .newCall(request)
+            .execute()
+            .use { response ->
+
+                if (!response.isSuccessful) {
+                    throw IOException(
+                        "NEXRAD download failed: " +
+                            response.code
+                    )
+                }
+
+                return response.body
+                    ?.bytes()
+                    ?: throw IOException(
+                        "NEXRAD returned an empty file"
+                    )
+            }
+    }
+
+    private fun encodeQueryValue(
+        value: String
     ): String {
 
-        val request = Request.Builder()
-            .url(url)
-            .header("User-Agent", USER_AGENT)
-            .build()
-
-        val response = client.newCall(request).execute()
-
-        if (!response.isSuccessful) {
-            throw IllegalStateException(
-                "HTTP ${response.code} from $url"
+        return java.net.URLEncoder
+            .encode(
+                value,
+                Charsets.UTF_8.name()
             )
-        }
-
-        return response.body.string()
+            .replace("+", "%20")
     }
 
-    private fun parseCommonPrefixes(
-        xml: String
-    ): List<String> {
+    private fun encodePathSegment(
+        value: String
+    ): String {
 
-        val result = ArrayList<String>()
-
-        val parser =
-            XmlPullParserFactory
-                .newInstance()
-                .newPullParser()
-
-        parser.setInput(
-            ByteArrayInputStream(
-                xml.toByteArray()
-            ),
-            "UTF-8"
-        )
-
-        var event = parser.eventType
-
-        while (event != XmlPullParser.END_DOCUMENT) {
-
-            if (
-                event == XmlPullParser.START_TAG &&
-                parser.name == "Prefix"
-            ) {
-                result += parser.nextText()
-            }
-
-            event = parser.next()
-        }
-
-        return result
-    }
-
-    private fun parseKeys(
-        xml: String
-    ): List<String> {
-
-        val result = ArrayList<String>()
-
-        val parser =
-            XmlPullParserFactory
-                .newInstance()
-                .newPullParser()
-
-        parser.setInput(
-            ByteArrayInputStream(
-                xml.toByteArray()
-            ),
-            "UTF-8"
-        )
-
-        var event = parser.eventType
-
-        while (event != XmlPullParser.END_DOCUMENT) {
-
-            if (
-                event == XmlPullParser.START_TAG &&
-                parser.name == "Key"
-            ) {
-                result += parser.nextText()
-            }
-
-            event = parser.next()
-        }
-
-        return result
-    }
-
-    private fun extractChunkNumber(
-        key: String
-    ): Int {
-
-        val name =
-            key.substringAfterLast('/')
-
-        val match =
-            Regex("""-(\d+)-(S|I\d*|E)$""")
-                .find(name)
-
-        return match
-            ?.groupValues
-            ?.getOrNull(1)
-            ?.toIntOrNull()
-            ?: Int.MAX_VALUE
+        return java.net.URLEncoder
+            .encode(
+                value,
+                Charsets.UTF_8.name()
+            )
+            .replace("+", "%20")
     }
 
     private fun distanceMeters(
-        lat1: Double,
-        lon1: Double,
-        lat2: Double,
-        lon2: Double
+        latitude1: Double,
+        longitude1: Double,
+        latitude2: Double,
+        longitude2: Double
     ): Double {
 
-        val earthRadius = 6_371_000.0
+        val results =
+            FloatArray(1)
 
-        val dLat =
-            Math.toRadians(lat2 - lat1)
+        Location.distanceBetween(
+            latitude1,
+            longitude1,
+            latitude2,
+            longitude2,
+            results
+        )
 
-        val dLon =
-            Math.toRadians(lon2 - lon1)
-
-        val a =
-            sin(dLat / 2).pow(2) +
-                    cos(Math.toRadians(lat1)) *
-                    cos(Math.toRadians(lat2)) *
-                    sin(dLon / 2).pow(2)
-
-        return earthRadius *
-                2.0 *
-                atan2(
-                    sqrt(a),
-                    sqrt(1.0 - a)
-                )
+        return results[0].toDouble()
     }
+
+    private data class RadarStation(
+        val id: String,
+        val name: String,
+        val latitude: Double,
+        val longitude: Double
+    )
 }
