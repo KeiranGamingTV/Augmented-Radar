@@ -3,149 +3,121 @@ package com.keiranhaas.threedradarcamera.radar
 import com.keiranhaas.threedradarcamera.model.RadarPoint
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 object SyntheticRadar {
 
+    private val tiltAngles = listOf(
+        0.5f,
+        1.0f,
+        1.5f,
+        2.0f,
+        3.0f,
+        4.5f
+    )
+
     fun create(): List<RadarPoint> {
+        val points = ArrayList<RadarPoint>()
 
-        val points =
-            ArrayList<RadarPoint>()
-
-        /*
-         * Create several concentric radar rings.
-         *
-         * This gives us an obvious 3D shape when viewed
-         * through the camera.
-         */
-
-        val tilts =
-            listOf(
-                0.5f,
-                1.0f,
-                1.5f,
-                2.0f,
-                3.0f,
-                4.5f
-            )
-
-        for (elevation in tilts) {
-
+        for (elevation in tiltAngles) {
             val elevationRadians =
-                Math.toRadians(
-                    elevation.toDouble()
-                )
+                Math.toRadians(elevation.toDouble())
 
-            for (
-                azimuth in
-                0 until 360 step 6
-            ) {
-
+            for (azimuth in 0 until 360 step 4) {
                 val azimuthRadians =
-                    Math.toRadians(
-                        azimuth.toDouble()
-                    )
+                    Math.toRadians(azimuth.toDouble())
 
-                for (
-                    range in
-                    1000..30000 step 2000
-                ) {
+                for (range in 1_000..40_000 step 1_000) {
 
-                    val horizontal =
-                        range *
-                                cos(elevationRadians)
-
-                    val east =
-                        (
-                            horizontal *
-                                    sin(azimuthRadians)
-                            ).toFloat()
-
-                    val north =
-                        (
-                            horizontal *
-                                    cos(azimuthRadians)
-                            ).toFloat()
-
-                    val up =
-                        (
-                            range *
-                                    sin(elevationRadians)
-                            ).toFloat()
+                    val horizontalRange =
+                        range * cos(elevationRadians)
 
                     /*
-                     * Create a synthetic storm structure
-                     * toward the northeast.
+                     * Meteorological azimuth:
+                     *
+                     * 0°   = North
+                     * 90°  = East
+                     * 180° = South
+                     * 270° = West
                      */
+                    val east =
+                        (horizontalRange * sin(azimuthRadians)).toFloat()
 
-                    val stormEast =
-                        10_000f
+                    val north =
+                        (horizontalRange * cos(azimuthRadians)).toFloat()
 
-                    val stormNorth =
-                        18_000f
+                    val up =
+                        (range * sin(elevationRadians)).toFloat()
 
-                    val distanceToStorm =
-                        kotlin.math.sqrt(
-                            (
-                                east -
-                                        stormEast
-                                ).pow(2) +
-                                        (
-                                            north -
-                                                    stormNorth
-                                            ).pow(2)
+                    /*
+                     * Synthetic storm cell.
+                     *
+                     * The storm is intentionally offset from the radar
+                     * so that the 3D structure is obvious when viewed
+                     * through AR.
+                     */
+                    val stormEast = 10_000f
+                    val stormNorth = 18_000f
+
+                    val horizontalDistance =
+                        sqrt(
+                            (east - stormEast) * (east - stormEast) +
+                                (north - stormNorth) * (north - stormNorth)
                         )
 
-                    val reflectivity =
-                        when {
-                            distanceToStorm < 2500f ->
-                                55f
+                    /*
+                     * Give the storm a vertical structure.
+                     *
+                     * Higher tilts become weaker, producing a
+                     * recognizable 3D storm column rather than
+                     * identical copies of the same 2D sweep.
+                     */
+                    val tiltFactor = when {
+                        elevation <= 1.0f -> 1.00f
+                        elevation <= 2.0f -> 0.90f
+                        elevation <= 3.0f -> 0.75f
+                        else -> 0.55f
+                    }
 
-                            distanceToStorm < 5000f ->
-                                45f
+                    val reflectivity = when {
+                        horizontalDistance < 2_000f ->
+                            58f * tiltFactor
 
-                            distanceToStorm < 7500f ->
-                                35f
+                        horizontalDistance < 4_000f ->
+                            50f * tiltFactor
 
-                            distanceToStorm < 10000f ->
-                                25f
+                        horizontalDistance < 6_000f ->
+                            42f * tiltFactor
 
-                            else ->
-                                5f
-                        }
+                        horizontalDistance < 8_000f ->
+                            34f * tiltFactor
 
+                        horizontalDistance < 10_000f ->
+                            26f * tiltFactor
+
+                        else ->
+                            0f
+                    }
+
+                    /*
+                     * Only create gates that would actually be
+                     * interesting to the radar display.
+                     */
                     if (reflectivity >= 20f) {
-
-                        points +=
-                            RadarPoint(
-                                eastMeters = east,
-                                upMeters = up,
-                                northMeters = north,
-                                reflectivityDbz =
-                                    reflectivity,
-                                azimuthDegrees =
-                                    azimuth.toFloat(),
-                                elevationDegrees =
-                                    elevation,
-                                rangeMeters =
-                                    range.toFloat()
-                            )
+                        points += RadarPoint(
+                            eastMeters = east,
+                            upMeters = up,
+                            northMeters = north,
+                            reflectivityDbz = reflectivity,
+                            azimuthDegrees = azimuth.toFloat(),
+                            elevationDegrees = elevation,
+                            rangeMeters = range.toFloat()
+                        )
                     }
                 }
             }
         }
 
         return points
-    }
-
-    private fun Float.pow(
-        exponent: Int
-    ): Float {
-        return toDouble()
-            .let { value ->
-                Math.pow(
-                    value,
-                    exponent.toDouble()
-                ).toFloat()
-            }
     }
 }
