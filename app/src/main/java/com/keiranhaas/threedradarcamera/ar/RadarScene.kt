@@ -1,10 +1,12 @@
 package com.keiranhaas.threedradarcamera.ar
 
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import io.github.sceneview.ar.ARSceneView
 import io.github.sceneview.math.Color
+import io.github.sceneview.math.Position
 import io.github.sceneview.rememberEngine
 import io.github.sceneview.rememberMaterialLoader
 import com.keiranhaas.threedradarcamera.model.RadarPoint
@@ -15,89 +17,141 @@ fun RadarScene(
     radarPoints: List<RadarPoint>
 ) {
 
-    val engine =
-        rememberEngine()
+    val engine = rememberEngine()
 
     val materialLoader =
         rememberMaterialLoader(engine)
 
-    val materials =
+    val weakMaterial =
         remember(materialLoader) {
-
-            listOf(
-                Color(
-                    0.55f,
-                    0.78f,
-                    1.0f,
-                    0.45f
-                ),
-                Color(
-                    0.18f,
-                    0.55f,
-                    1.0f,
-                    0.50f
-                ),
+            materialLoader.createColorInstance(
                 Color(
                     0.20f,
-                    0.80f,
-                    0.30f,
+                    0.65f,
+                    1.00f,
                     0.55f
                 ),
+                unlit = true
+            )
+        }
+
+    val lightMaterial =
+        remember(materialLoader) {
+            materialLoader.createColorInstance(
                 Color(
-                    1.0f,
-                    0.90f,
-                    0.15f,
+                    0.20f,
+                    1.00f,
+                    0.30f,
                     0.60f
                 ),
+                unlit = true
+            )
+        }
+
+    val moderateMaterial =
+        remember(materialLoader) {
+            materialLoader.createColorInstance(
                 Color(
-                    1.0f,
-                    0.45f,
+                    1.00f,
+                    0.90f,
                     0.10f,
                     0.65f
                 ),
+                unlit = true
+            )
+        }
+
+    val strongMaterial =
+        remember(materialLoader) {
+            materialLoader.createColorInstance(
                 Color(
-                    1.0f,
-                    0.10f,
-                    0.10f,
-                    0.70f
-                ),
-                Color(
-                    1.0f,
-                    0.10f,
-                    1.0f,
+                    1.00f,
+                    0.20f,
+                    0.05f,
                     0.75f
-                )
-            ).map {
-                materialLoader.createColorInstance(it)
-            }
+                ),
+                unlit = true
+            )
         }
 
     ARSceneView(
-        modifier = modifier,
-        engine = engine,
+        modifier = modifier.fillMaxSize(),
 
         planeRenderer = false,
 
-        sessionConfiguration = { _, config ->
+        sessionConfiguration = { session, config ->
 
             config.depthMode =
-                com.google.ar.core.Config.DepthMode.AUTOMATIC
+                if (
+                    session.isDepthModeSupported(
+                        com.google.ar.core.Config.DepthMode.AUTOMATIC
+                    )
+                ) {
+                    com.google.ar.core.Config.DepthMode.AUTOMATIC
+                } else {
+                    com.google.ar.core.Config.DepthMode.DISABLED
+                }
 
             config.instantPlacementMode =
                 com.google.ar.core.Config.InstantPlacementMode.DISABLED
-        },
 
-        onSessionFailure = {
-            // The UI layer will report AR failure.
+            config.lightEstimationMode =
+                com.google.ar.core.Config.LightEstimationMode.ENVIRONMENTAL_HDR
         }
     ) {
 
         /*
-         * Radar geometry is injected here.
+         * TEMPORARY RENDERER
          *
-         * The actual mesh lifecycle will be expanded in the
-         * next pass so the volume can update without rebuilding
-         * the AR session.
+         * We intentionally limit the number of points during
+         * development. A complete NEXRAD volume can contain
+         * hundreds of thousands of gates.
          */
+        radarPoints
+            .take(2500)
+            .forEachIndexed { index, point ->
+
+                val material =
+                    when {
+                        point.reflectivityDbz >= 50f ->
+                            strongMaterial
+
+                        point.reflectivityDbz >= 40f ->
+                            moderateMaterial
+
+                        point.reflectivityDbz >= 20f ->
+                            lightMaterial
+
+                        else ->
+                            weakMaterial
+                    }
+
+                /*
+                 * SceneView/ARCore:
+                 *
+                 * X = east
+                 * Y = up
+                 * Z = toward camera
+                 *
+                 * Our radar model uses:
+                 *
+                 * X = east
+                 * Y = up
+                 * Z = north
+                 *
+                 * The sign is therefore inverted when entering
+                 * the SceneView coordinate system.
+                 */
+
+                io.github.sceneview.SphereNode(
+                    radius = 0.035f,
+                    position = Position(
+                        x = point.eastMeters,
+                        y = point.upMeters,
+                        z = -point.northMeters
+                    ),
+                    materialInstance = material
+                )
+            }
     }
 }
