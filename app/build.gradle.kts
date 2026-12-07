@@ -1,3 +1,5 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -5,9 +7,9 @@ plugins {
 }
 
 android {
-    namespace = "com.keiranhaas.3dradarcamera"
+    namespace = "com.keiranhaas.threedradarcamera"
 
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.keiranhaas.3dradarcamera"
@@ -37,12 +39,8 @@ android {
     }
 
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
-    }
-
-    kotlinOptions {
-        jvmTarget = "17"
+        sourceCompatibility = JavaVersion.VERSION_21
+        targetCompatibility = JavaVersion.VERSION_21
     }
 
     buildFeatures {
@@ -56,15 +54,19 @@ android {
     }
 }
 
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_21)
+    }
+}
+
 dependencies {
 
-    // AndroidX
     implementation("androidx.core:core-ktx:1.17.0")
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.2")
 
-    // Compose
-    implementation(platform("androidx.compose:compose-bom:2025.08.01"))
+    implementation(platform("androidx.compose:compose-bom:2026.09.00"))
 
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")
@@ -73,18 +75,13 @@ dependencies {
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 
-    // ARCore + SceneView
     implementation("io.github.sceneview:arsceneview:4.38.0")
 
-    // Location
     implementation("com.google.android.gms:play-services-location:21.3.0")
 
-    // Networking
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
-    // BZip2 support for NEXRAD Archive II records
     implementation("org.apache.commons:commons-compress:1.28.0")
 
-    // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 }
