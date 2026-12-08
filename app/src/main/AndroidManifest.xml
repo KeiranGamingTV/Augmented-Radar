@@ -26,10 +26,6 @@
             android:name="com.google.ar.core"
             android:value="required" />
 
-        <meta-data
-            android:name="com.google.android.ar.API_KEY"
-            android:value="AIzaSyDATiE_8ndd40gFgqt-qruXzvayN1SVopY" />
-
         <activity
             android:name=".MainActivity"
             android:screenOrientation="portrait"
