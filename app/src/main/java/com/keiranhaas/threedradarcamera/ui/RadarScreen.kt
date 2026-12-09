@@ -44,6 +44,12 @@ import com.keiranhaas.threedradarcamera.radar.SyntheticRadar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.keiranhaas.threedradarcamera.radar.StormIndex
+import com.keiranhaas.threedradarcamera.radar.StormLocator
+import com.keiranhaas.threedradarcamera.radar.TargetFix
+import com.keiranhaas.threedradarcamera.ar.UserPose
+import androidx.compose.runtime.produceState
+import kotlinx.coroutines.delay
 
 @Composable
 fun RadarScreen() {
@@ -64,6 +70,41 @@ fun RadarScreen() {
     var hiddenElevations by remember { mutableStateOf(emptySet<Int>()) }
     var depthSupported by remember { mutableStateOf(false) }
     var depthOcclusionEnabled by remember { mutableStateOf(true) }
+
+
+    val poseState = remember { mutableStateOf<UserPose?>(null) }
+    var nearestStorm by remember { mutableStateOf<TargetFix?>(null) }
+    var radarFix by remember { mutableStateOf<TargetFix?>(null) }
+
+    val stormIndex by produceState<StormIndex?>(null, radarVolume) {
+        value = null
+        val volume = radarVolume
+        if (volume != null) {
+            value = withContext(Dispatchers.Default) { StormLocator.build(volume) }
+        }
+    }
+
+    LaunchedEffect(stormIndex) {
+        val index = stormIndex
+        if (index == null) {
+            nearestStorm = null
+            radarFix = null
+            return@LaunchedEffect
+        }
+        while (true) {
+            val pose = poseState.value
+            if (pose == null) {
+                nearestStorm = null
+                radarFix = null
+            } else {
+                nearestStorm = withContext(Dispatchers.Default) {
+                    StormLocator.nearestStorm(index, pose.latitude, pose.longitude)
+                }
+                radarFix = StormLocator.radarFix(index, pose.latitude, pose.longitude)
+            }
+            delay(1000)
+        }
+    }
 
     fun hasLocationPermission(): Boolean =
         ContextCompat.checkSelfPermission(
@@ -181,13 +222,31 @@ fun RadarScreen() {
             depthOcclusionEnabled = depthOcclusionEnabled,
             onGeospatialStatusChanged = { geospatialStatus = it },
             onMeshStatusChanged = { meshStatus = it },
-            onDepthSupportChanged = { depthSupported = it }
+            onDepthSupportChanged = { depthSupported = it },
+            onUserPoseChanged = { poseState.value = it }
+        )
+
+
+        CompassBar(
+            poseState = poseState,
+            markers = buildList {
+                val radar = radarFix
+                if (radar != null && radar.distanceMeters > 500f && radarVolume?.isSynthetic != true) {
+                    add(CompassMarker(radar.bearingDegrees, "R", Color(0xFFFFE066)))
+                }
+                nearestStorm?.let {
+                    add(CompassMarker(it.bearingDegrees, "!", Color(0xFFFF4D3D)))
+                }
+            },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 24.dp, start = 16.dp, end = 16.dp)
         )
 
         Surface(
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = 24.dp, start = 16.dp, end = 16.dp),
+                .padding(top = 96.dp, start = 16.dp, end = 16.dp),
             color = Color.Black.copy(alpha = 0.72f),
             tonalElevation = 4.dp
         ) {
@@ -214,6 +273,11 @@ fun RadarScreen() {
                     text = meshSummary(meshStatus),
                     style = MaterialTheme.typography.bodySmall,
                     color = Color.White.copy(alpha = 0.80f)
+                )
+                Text(
+                    text = stormSummary(stormIndex, nearestStorm),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFFFB3A8)
                 )
                 radarVolume?.let { volume ->
                     Text(
@@ -351,4 +415,21 @@ private fun mslAltitude(location: Location): Double {
         return location.mslAltitudeMeters
     }
     return location.altitude
+}
+
+
+private fun stormSummary(index: StormIndex?, fix: TargetFix?): String {
+    if (index == null) return "Locating storms…"
+    if (index.size == 0) {
+        return "No storms ≥ ${StormLocator.STORM_DBZ.toInt()} dBZ in this volume"
+    }
+    if (fix == null) return "Nearest storm: waiting for Earth tracking…"
+
+    val distance = if (fix.distanceMeters < 10_000f) {
+        "%.1f km".format(fix.distanceMeters / 1000f)
+    } else {
+        "%.0f km".format(fix.distanceMeters / 1000f)
+    }
+    return "Nearest storm: $distance ${StormLocator.compassPoint(fix.bearingDegrees)} " +
+            "(%03d°) • %.0f dBZ".format(fix.bearingDegrees.toInt(), fix.dbz)
 }

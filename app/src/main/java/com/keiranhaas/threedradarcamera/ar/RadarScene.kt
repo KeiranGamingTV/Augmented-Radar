@@ -55,7 +55,8 @@ fun RadarScene(
     depthOcclusionEnabled: Boolean = true,
     onGeospatialStatusChanged: (String) -> Unit = {},
     onMeshStatusChanged: (RadarMeshStatus) -> Unit = {},
-    onDepthSupportChanged: (Boolean) -> Unit = {}
+    onDepthSupportChanged: (Boolean) -> Unit = {},
+    onUserPoseChanged: (UserPose) -> Unit = {}
 ) {
     val engine = rememberEngine()
     val materialLoader = rememberMaterialLoader(engine)
@@ -76,6 +77,8 @@ fun RadarScene(
     val geospatialStatus by rememberUpdatedState(onGeospatialStatusChanged)
     val meshStatus by rememberUpdatedState(onMeshStatusChanged)
     val depthSupport by rememberUpdatedState(onDepthSupportChanged)
+    val userPoseChanged by rememberUpdatedState(onUserPoseChanged)
+    val poseSmoother = remember { PoseSmoother() }
 
     var depthSupported by remember { mutableStateOf(false) }
     val statusThrottle = remember { StatusThrottle() }
@@ -157,7 +160,6 @@ fun RadarScene(
             }
         },
         onSessionUpdated = { session, _ ->
-            val volume = radarVolume ?: return@ARSceneView
             val earth = session.earth ?: return@ARSceneView
 
             if (earth.trackingState != TrackingState.TRACKING) {
@@ -169,6 +171,9 @@ fun RadarScene(
             }
 
             val pose = earth.cameraGeospatialPose
+            poseSmoother.update(pose)?.let { userPoseChanged(it) }
+
+            val volume = radarVolume ?: return@ARSceneView
             val accuracy = "±%d m, heading ±%.1f°".format(
                 pose.horizontalAccuracy.roundToInt(),
                 pose.orientationYawAccuracy
