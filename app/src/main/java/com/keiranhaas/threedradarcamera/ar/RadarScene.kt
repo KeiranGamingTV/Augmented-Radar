@@ -31,6 +31,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
+import io.github.sceneview.ar.rememberARCameraStream
 
 data class RadarMeshStatus(
     val building: Boolean = false,
@@ -81,6 +82,11 @@ fun RadarScene(
     val poseSmoother = remember { PoseSmoother() }
 
     var depthSupported by remember { mutableStateOf(false) }
+
+    val cameraStream = rememberARCameraStream(materialLoader)
+    SideEffect {
+        cameraStream.isDepthOcclusionEnabled = depthOcclusionEnabled && depthSupported
+    }
     val statusThrottle = remember { StatusThrottle() }
 
     val settings = remember(minimumDbz, maximumRangeMeters, maximumTriangles) {
@@ -138,6 +144,7 @@ fun RadarScene(
         modifier = modifier.fillMaxSize(),
         engine = engine,
         materialLoader = materialLoader,
+        cameraStream = cameraStream,
         cameraNode = cameraNode,
         planeRenderer = false,
         sessionConfiguration = { session, config ->
@@ -224,10 +231,6 @@ fun RadarScene(
             }
         }
     ) {
-        if (depthOcclusionEnabled && depthSupported) {
-            DepthOccluder(materialLoader)
-        }
-
         geospatialAnchor?.let { anchor ->
             AnchorNode(anchor = anchor) {
                 DisposableEffect(parentNode, renderer) {
@@ -238,28 +241,6 @@ fun RadarScene(
             }
         }
     }
-}
-
-@Composable
-private fun ARSceneScope.DepthOccluder(materialLoader: MaterialLoader) {
-    val occlusionMaterial = remember(materialLoader) {
-        materialLoader.createOcclusionInstance()
-    }
-    DisposableEffect(occlusionMaterial) {
-        onDispose { runCatching { materialLoader.destroyMaterialInstance(occlusionMaterial) } }
-    }
-
-    val depthMesh = rememberDepthMesh(
-        refreshIntervalMs = 150L,
-        stride = 4,
-        edgeThresholdMeters = 0.3f,
-        materialInstance = occlusionMaterial,
-        builder = {
-            castShadows(false)
-            receiveShadows(false)
-        }
-    )
-    DepthMeshNode(node = depthMesh)
 }
 
 private class StatusThrottle {

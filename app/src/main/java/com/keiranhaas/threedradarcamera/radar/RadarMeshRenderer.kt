@@ -167,7 +167,7 @@ class RadarMeshRenderer(
             ((max[2] - min[2]) * 0.5f).coerceAtLeast(0.5f)
         )
 
-        val priority = (chunk.bandIndex - 1).coerceIn(0, 7)
+        val priority = (chunk.bandIndex - 1).coerceIn(0, 6) + 1
 
         return MeshNode(
             engine = engine,

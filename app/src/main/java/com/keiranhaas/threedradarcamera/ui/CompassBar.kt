@@ -54,7 +54,7 @@ fun CompassBar(
     Canvas(
         modifier = modifier
             .fillMaxWidth()
-            .height(64.dp)
+            .height(76.dp)
     ) {
         drawRect(Color.Black.copy(alpha = 0.35f))
 
@@ -117,7 +117,7 @@ fun CompassBar(
         drawText(
             readout,
             Color(0xFFFFE066),
-            Offset(centerX - readout.size.width / 2f, size.height - readout.size.height - 2.dp.toPx()),
+            Offset(centerX - readout.size.width / 2f, 32.dp.toPx()),
             shadow = shadow
         )
 
@@ -126,7 +126,7 @@ fun CompassBar(
             val offScreen = kotlin.math.abs(delta) > half - 4f
             val clamped = delta.coerceIn(-half + 4f, half - 4f)
             val x = centerX + clamped * perDegree
-            val y = 44.dp.toPx()
+            val y = 62.dp.toPx()
 
             drawCircle(
                 marker.color,

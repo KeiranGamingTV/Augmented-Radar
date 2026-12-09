@@ -50,6 +50,7 @@ import com.keiranhaas.threedradarcamera.radar.TargetFix
 import com.keiranhaas.threedradarcamera.ar.UserPose
 import androidx.compose.runtime.produceState
 import kotlinx.coroutines.delay
+import androidx.compose.foundation.layout.statusBarsPadding
 
 @Composable
 fun RadarScreen() {
@@ -240,13 +241,15 @@ fun RadarScreen() {
             },
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = 24.dp, start = 16.dp, end = 16.dp)
+                .statusBarsPadding()
+                .padding(top = 4.dp, start = 16.dp, end = 16.dp)
         )
 
         Surface(
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = 96.dp, start = 16.dp, end = 16.dp),
+                .statusBarsPadding()
+                .padding(top = 84.dp, start = 16.dp, end = 16.dp),
             color = Color.Black.copy(alpha = 0.72f),
             tonalElevation = 4.dp
         ) {
