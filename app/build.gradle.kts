@@ -78,6 +78,7 @@ dependencies {
     implementation("io.github.sceneview:arsceneview:4.38.0")
 
     implementation("com.google.android.gms:play-services-location:21.3.0")
+    implementation("com.google.android.gms:play-services-auth:21.3.0")
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
