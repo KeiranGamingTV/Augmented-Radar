@@ -26,7 +26,8 @@ class TargetFix(
 
 object StormLocator {
 
-    const val STORM_DBZ = 30f
+    const val STORM_DBZ = 35f
+    const val MIN_TILTS = 4
 
     private const val CELL_METERS = 500.0
     private const val EARTH_RADIUS_METERS = 6_371_000.0
@@ -43,15 +44,22 @@ object StormLocator {
         var east = FloatArray(4096)
         var north = FloatArray(4096)
         var peak = FloatArray(4096)
+        var tilts = IntArray(4096)
+        var lastSweep = IntArray(4096)
         var count = 0
 
-        for (sweep in volume.sweeps) {
+        for ((sweepIndex, sweep) in volume.sweeps.withIndex()) {
             for (radial in 0 until sweep.radialCount) {
                 val azimuth = sweep.azimuthDegrees[radial].toDouble()
                 val elevation = sweep.radialElevationDegrees[radial].toDouble()
                 for (gate in 0 until sweep.gateCount) {
                     val dbz = sweep.dbzAt(radial, gate)
-                    if (dbz.isNaN() || dbz < thresholdDbz) continue
+                    if (dbz > peak[existing]) peak[existing] = dbz
+                    if (lastSweep[existing] != sweepIndex) {
+                        lastSweep[existing] = sweepIndex
+                        tilts[existing]++
+                    }
+                    continue
 
                     frame.toScene(
                         sweep.gateCenterRangeMeters(gate).toDouble(),
@@ -77,13 +85,28 @@ object StormLocator {
                         east = east.copyOf(count * 2)
                         north = north.copyOf(count * 2)
                         peak = peak.copyOf(count * 2)
+                        tilts = tilts.copyOf(count * 2)
+                        lastSweep = lastSweep.copyOf(count * 2)
                     }
                     east[count] = e
                     north[count] = n
                     peak[count] = dbz
+                    tilts[count] = 1
+                    lastSweep[count] = sweepIndex
                     slots[key] = count
                     count++
                 }
+            }
+        }
+
+        val required = if (volume.sweeps.size >= MIN_TILTS) MIN_TILTS else 1
+        var kept = 0
+        for (i in 0 until count) {
+            if (tilts[i] >= required) {
+                east[kept] = east[i]
+                north[kept] = north[i]
+                peak[kept] = peak[i]
+                kept++
             }
         }
 
@@ -91,9 +114,9 @@ object StormLocator {
             radarLatitude = volume.radarLatitude,
             radarLongitude = volume.radarLongitude,
             isSynthetic = volume.isSynthetic,
-            eastMeters = east.copyOf(count),
-            northMeters = north.copyOf(count),
-            dbz = peak.copyOf(count)
+            eastMeters = east.copyOf(kept),
+            northMeters = north.copyOf(kept),
+            dbz = peak.copyOf(kept)
         )
     }
 
