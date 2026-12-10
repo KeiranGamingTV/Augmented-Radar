@@ -105,12 +105,14 @@ fun RadarScene(
     }
     val statusThrottle = remember { StatusThrottle() }
 
-    val settings = remember(minimumDbz, maximumRangeMeters, maximumTriangles, towersEnabled, towerZone) {
+    var towersBuilt by remember { mutableStateOf(false) }
+
+    val settings = remember(minimumDbz, maximumRangeMeters, maximumTriangles, towersEnabled, towerZone, towersBuilt) {
         RadarDisplaySettings(
             minimumDbz = minimumDbz,
             maximumRangeMeters = maximumRangeMeters,
             maximumTriangles = maximumTriangles,
-            exclusion = if (towersEnabled) towerZone else null
+            exclusion = if (towersEnabled && towersBuilt) towerZone else null
         )
     }
 
@@ -149,6 +151,7 @@ fun RadarScene(
         val volume = radarVolume
         val zone = towerZone
         if (volume == null || zone == null || !towersEnabled) {
+            towersBuilt = false
             towerRenderer.clear()
             towerStatus(
                 if (towersEnabled) "Storm towers: waiting for a storm" else "Storm towers: off"
@@ -166,10 +169,12 @@ fun RadarScene(
             val millis = SystemClock.elapsedRealtime() - started
 
             if (mesh == null) {
+                towersBuilt = false
                 towerRenderer.clear()
                 towerStatus("Storm towers: too detailed to draw here")
             } else {
                 towerRenderer.show(mesh)
+                towersBuilt = mesh.triangleCount > 0
                 towerStatus(
                     if (mesh.triangleCount == 0) {
                         "Storm towers: no echoes of 30 dBZ or more in the storm area"
@@ -186,6 +191,7 @@ fun RadarScene(
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (exception: Exception) {
+            towersBuilt = false
             towerStatus(
                 "Storm towers error: " + (exception.message ?: exception.javaClass.simpleName)
             )

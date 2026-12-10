@@ -101,11 +101,12 @@ object TowerFieldBuilder {
     }
 
     private fun smooth(values: FloatArray, nx: Int, ny: Int, nz: Int) {
+        val raw = values.copyOf()
         val temp = FloatArray(values.size)
         pass(values, temp, nx, ny, nz, 1)
         pass(temp, values, nx, ny, nz, nx)
         pass(values, temp, nx, ny, nz, nx * ny)
-        System.arraycopy(temp, 0, values, 0, values.size)
+        for (index in values.indices) values[index] = max(raw[index], temp[index])
     }
 
     private fun pass(
