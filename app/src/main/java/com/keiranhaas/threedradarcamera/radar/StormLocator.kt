@@ -78,6 +78,10 @@ object StormLocator {
                     val existing = slots[key]
                     if (existing != null) {
                         if (dbz > peak[existing]) peak[existing] = dbz
+                        if (lastSweep[existing] != sweepIndex) {
+                            lastSweep[existing] = sweepIndex
+                            tilts[existing]++
+                        }
                         continue
                     }
 
