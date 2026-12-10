@@ -74,6 +74,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import kotlin.math.roundToInt
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.verticalScroll
 
 private const val REFRESH_INTERVAL_MILLIS = 120_000L
 
@@ -239,6 +241,17 @@ fun RadarScreen(
         }
 
         val current = radarVolume
+        if (
+            current != null &&
+            !current.isSynthetic &&
+            current.radarId == volume.radarId &&
+            current.generatedAtMillis == volume.generatedAtMillis
+        ) {
+            scanKey = scan.objectKey
+            status = describe(current)
+            return true
+        }
+
         previousVolume = current?.takeIf {
             !it.isSynthetic &&
                     it.radarId == volume.radarId &&
@@ -568,6 +581,8 @@ fun RadarScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(max = 320.dp)
+                    .verticalScroll(rememberScrollState())
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
