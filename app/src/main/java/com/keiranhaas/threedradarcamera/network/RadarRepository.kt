@@ -76,6 +76,19 @@ class RadarRepository(
             parser.parse(data)
         }
 
+    private var cachedStations: List<RadarStation>? = null
+
+    suspend fun loadLatestScan(location: Location, knownObjectKey: String?): RadarScan? =
+        withContext(Dispatchers.IO) {
+            val stations = cachedStations ?: loadRadarStations().also { if (it.isNotEmpty()) cachedStations = it }
+            if (stations.isEmpty()) throw IOException("NWS returned no radar stations")
+            val nearest = stations.minByOrNull { distanceMeters(location.latitude, location.longitude, it.latitude, it.longitude) }
+                ?: throw IOException("Unable to determine nearest radar")
+            val objectKey = findLatestVolumeKey(nearest.id)
+            if (objectKey == knownObjectKey) return@withContext null
+            RadarScan(parser.parse(downloadObject(objectKey)), objectKey)
+        }
+
     private fun loadRadarStations():
         List<RadarStation> {
 
@@ -433,3 +446,5 @@ class RadarRepository(
         val longitude: Double
     )
 }
+
+class RadarScan(val volume: RadarVolume, val objectKey: String)

@@ -57,7 +57,8 @@ fun RadarScene(
     onGeospatialStatusChanged: (String) -> Unit = {},
     onMeshStatusChanged: (RadarMeshStatus) -> Unit = {},
     onDepthSupportChanged: (Boolean) -> Unit = {},
-    onUserPoseChanged: (UserPose) -> Unit = {}
+    onUserPoseChanged: (UserPose) -> Unit = {},
+    headingOffsetDegrees: Float = 0f
 ) {
     val engine = rememberEngine()
     val materialLoader = rememberMaterialLoader(engine)
@@ -80,6 +81,7 @@ fun RadarScene(
     val depthSupport by rememberUpdatedState(onDepthSupportChanged)
     val userPoseChanged by rememberUpdatedState(onUserPoseChanged)
     val poseSmoother = remember { PoseSmoother() }
+    val headingOffset by rememberUpdatedState(headingOffsetDegrees)
 
     var depthSupported by remember { mutableStateOf(false) }
 
@@ -134,10 +136,16 @@ fun RadarScene(
 
     var geospatialAnchor by remember(
         radarVolume?.radarId,
-        radarVolume?.generatedAtMillis,
-        radarVolume?.anchorAltitudeMeters
+        radarVolume?.anchorAltitudeMeters,
+        radarVolume?.takeIf { it.isSynthetic }?.generatedAtMillis ?: 0L,
+        headingOffsetDegrees
     ) {
         mutableStateOf<Anchor?>(null)
+    }
+
+    DisposableEffect(geospatialAnchor) {
+        val anchor = geospatialAnchor
+        onDispose { anchor?.detach() }
     }
 
     ARSceneView(
@@ -204,14 +212,22 @@ fun RadarScene(
             }
 
             try {
-                geospatialAnchor = earth.createAnchor(
+                val placed = HeadingCalibration.rotateAboutUser(
+                    pose.latitude,
+                    pose.longitude,
                     volume.radarLatitude,
                     volume.radarLongitude,
+                    headingOffset
+                )
+                val q = HeadingCalibration.anchorQuaternion(headingOffset)
+                geospatialAnchor = earth.createAnchor(
+                    placed[0],
+                    placed[1],
                     altitude,
-                    0f,
-                    0f,
-                    0f,
-                    1f
+                    q[0],
+                    q[1],
+                    q[2],
+                    q[3]
                 )
                 statusThrottle.force(
                     "Radar ${volume.radarId} anchored at %.4f, %.4f, %.0f m · %s".format(
