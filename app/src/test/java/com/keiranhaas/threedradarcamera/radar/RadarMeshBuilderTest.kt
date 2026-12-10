@@ -42,4 +42,12 @@ class RadarMeshBuilderTest {
         val mesh = RadarMeshBuilder.build(volume, RadarDisplaySettings(minimumDbz = 150f))
         assertEquals(0, mesh.triangleCount)
     }
+
+    @Test
+    fun exclusionZoneRemovesGeometryInsideIt() {
+        val full = RadarMeshBuilder.build(volume, RadarDisplaySettings())
+        val zone = TowerZone(15_000f, 25_000f, 40_000f)
+        val cut = RadarMeshBuilder.build(volume, RadarDisplaySettings(exclusion = zone))
+        assertTrue(cut.triangleCount < full.triangleCount)
+    }
 }

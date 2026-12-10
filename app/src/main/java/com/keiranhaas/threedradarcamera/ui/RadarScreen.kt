@@ -62,6 +62,8 @@ import com.keiranhaas.threedradarcamera.radar.ScanAge
 import com.keiranhaas.threedradarcamera.radar.StormIndex
 import com.keiranhaas.threedradarcamera.radar.StormLocator
 import com.keiranhaas.threedradarcamera.radar.StormMotion
+import com.keiranhaas.threedradarcamera.radar.StormTowerBuilder
+import com.keiranhaas.threedradarcamera.radar.TowerZone
 import com.keiranhaas.threedradarcamera.radar.SyntheticRadar
 import com.keiranhaas.threedradarcamera.radar.TargetFix
 import com.keiranhaas.threedradarcamera.settings.AppPrefs
@@ -101,6 +103,10 @@ fun RadarScreen(
     var status by remember { mutableStateOf("Locating nearest radar…") }
     var geospatialStatus by remember { mutableStateOf("Waiting for ARCore…") }
     var meshStatus by remember { mutableStateOf(RadarMeshStatus()) }
+    var towersEnabled by remember { mutableStateOf(true) }
+    var coresEnabled by remember { mutableStateOf(true) }
+    var towerZone by remember { mutableStateOf<TowerZone?>(null) }
+    var towerStatus by remember { mutableStateOf("Storm towers: waiting for a storm") }
 
     var minimumDbz by remember { mutableStateOf(5f) }
     var maximumRangeKm by remember { mutableStateOf(230f) }
@@ -142,6 +148,17 @@ fun RadarScreen(
 
     LaunchedEffect(arEnabled) {
         poseState.value = null
+    }
+
+    LaunchedEffect(stormIndex) {
+        towerZone = null
+        val index = stormIndex ?: return@LaunchedEffect
+        if (index.size == 0) return@LaunchedEffect
+
+        val pose = snapshotFlow { poseState.value }.filterNotNull().first()
+        towerZone = withContext(Dispatchers.Default) {
+            StormTowerBuilder.zoneFor(index, pose.latitude, pose.longitude)
+        }
     }
 
     LaunchedEffect(stormIndex, previousVolume) {
@@ -399,7 +416,11 @@ fun RadarScreen(
                 onGeospatialStatusChanged = { geospatialStatus = it },
                 onMeshStatusChanged = { meshStatus = it },
                 onDepthSupportChanged = { depthSupported = it },
-                onUserPoseChanged = { poseState.value = it }
+                onUserPoseChanged = { poseState.value = it },
+                towerZone = towerZone,
+                towersEnabled = towersEnabled,
+                coresEnabled = coresEnabled,
+                onTowerStatusChanged = { towerStatus = it }
             )
         } else {
             Box(
@@ -517,6 +538,11 @@ fun RadarScreen(
                 if (arEnabled) {
                     Text(
                         text = meshSummary(meshStatus),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.White.copy(alpha = 0.80f)
+                    )
+                    Text(
+                        text = towerStatus,
                         style = MaterialTheme.typography.bodySmall,
                         color = Color.White.copy(alpha = 0.80f)
                     )
@@ -660,6 +686,33 @@ fun RadarScreen(
                                 checked = depthOcclusionEnabled && depthSupported,
                                 enabled = depthSupported,
                                 onCheckedChange = { depthOcclusionEnabled = it }
+                            )
+                        }
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "Storm towers (solid, interpolated)",
+                                color = Color.White,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Switch(
+                                checked = towersEnabled,
+                                onCheckedChange = { towersEnabled = it }
+                            )
+                        }
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "Highlight storm cores (45 dBZ+)",
+                                color = Color.White,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Switch(
+                                checked = coresEnabled,
+                                enabled = towersEnabled,
+                                onCheckedChange = { coresEnabled = it }
                             )
                         }
 

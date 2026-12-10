@@ -3,13 +3,16 @@ package com.keiranhaas.threedradarcamera.radar
 import com.keiranhaas.threedradarcamera.model.RadarVolume
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.sin
 
 data class RadarDisplaySettings(
     val minimumDbz: Float = 5f,
     val maximumRangeMeters: Float = 230_000f,
     /** GPU triangle budget for the whole volume (replaces the old 4,000-point cap). */
-    val maximumTriangles: Int = 3_000_000
+    val maximumTriangles: Int = 3_000_000,
+    val exclusion: TowerZone? = null
 )
 
 /** GPU-ready geometry for one elevation layer and one reflectivity band. */
@@ -221,10 +224,19 @@ object RadarMeshBuilder {
             gateLimit = limit
 
             bands = IntArray(radialCount * max(gateLimit, 1)) { -1 }
+            val zone = settings.exclusion
+            val cosElevation = cos(Math.toRadians(sweep.elevationDegrees.toDouble())).toFloat()
             for (i in 0 until radialCount) {
+                val azimuthRadians = Math.toRadians(sweep.azimuthDegrees[radials[i]].toDouble())
+                val sinAzimuth = sin(azimuthRadians).toFloat()
+                val cosAzimuth = cos(azimuthRadians).toFloat()
                 for (gate in 0 until gateLimit) {
                     val dbz = sweep.dbzAt(radials[i], gate)
                     if (dbz.isNaN() || dbz < settings.minimumDbz) continue
+                    if (zone != null) {
+                        val ground = sweep.gateCenterRangeMeters(gate) * cosElevation
+                        if (zone.contains(ground * sinAzimuth, ground * cosAzimuth)) continue
+                    }
                     val band = ReflectivityPalette.bandIndex(dbz)
                     if (band > 0 && ReflectivityPalette.bands[band].volumeOpacity > 0f) {
                         bands[i * gateLimit + gate] = band

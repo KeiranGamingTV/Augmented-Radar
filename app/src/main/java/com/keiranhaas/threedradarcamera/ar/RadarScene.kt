@@ -19,6 +19,8 @@ import com.keiranhaas.threedradarcamera.model.RadarVolume
 import com.keiranhaas.threedradarcamera.radar.RadarDisplaySettings
 import com.keiranhaas.threedradarcamera.radar.RadarMeshBuilder
 import com.keiranhaas.threedradarcamera.radar.RadarMeshData
+import com.keiranhaas.threedradarcamera.radar.StormTowerBuilder
+import com.keiranhaas.threedradarcamera.radar.TowerZone
 import io.github.sceneview.ar.ARSceneScope
 import io.github.sceneview.ar.ARSceneView
 import io.github.sceneview.ar.createARCameraNode
@@ -58,7 +60,11 @@ fun RadarScene(
     onMeshStatusChanged: (RadarMeshStatus) -> Unit = {},
     onDepthSupportChanged: (Boolean) -> Unit = {},
     onUserPoseChanged: (UserPose) -> Unit = {},
-    headingOffsetDegrees: Float = 0f
+    headingOffsetDegrees: Float = 0f,
+    towerZone: TowerZone? = null,
+    towersEnabled: Boolean = false,
+    coresEnabled: Boolean = true,
+    onTowerStatusChanged: (String) -> Unit = {}
 ) {
     val engine = rememberEngine()
     val materialLoader = rememberMaterialLoader(engine)
@@ -76,10 +82,18 @@ fun RadarScene(
         onDispose { renderer.dispose() }
     }
 
+    val towerRenderer = remember(engine, materialLoader) {
+        StormTowerRenderer(engine, materialLoader)
+    }
+    DisposableEffect(towerRenderer) {
+        onDispose { towerRenderer.dispose() }
+    }
+
     val geospatialStatus by rememberUpdatedState(onGeospatialStatusChanged)
     val meshStatus by rememberUpdatedState(onMeshStatusChanged)
     val depthSupport by rememberUpdatedState(onDepthSupportChanged)
     val userPoseChanged by rememberUpdatedState(onUserPoseChanged)
+    val towerStatus by rememberUpdatedState(onTowerStatusChanged)
     val poseSmoother = remember { PoseSmoother() }
     val headingOffset by rememberUpdatedState(headingOffsetDegrees)
 
@@ -91,11 +105,12 @@ fun RadarScene(
     }
     val statusThrottle = remember { StatusThrottle() }
 
-    val settings = remember(minimumDbz, maximumRangeMeters, maximumTriangles) {
+    val settings = remember(minimumDbz, maximumRangeMeters, maximumTriangles, towersEnabled, towerZone) {
         RadarDisplaySettings(
             minimumDbz = minimumDbz,
             maximumRangeMeters = maximumRangeMeters,
-            maximumTriangles = maximumTriangles
+            maximumTriangles = maximumTriangles,
+            exclusion = if (towersEnabled) towerZone else null
         )
     }
 
@@ -126,6 +141,53 @@ fun RadarScene(
                     mesh = renderer.displayedMesh,
                     error = exception.message ?: exception.javaClass.simpleName
                 )
+            )
+        }
+    }
+
+    LaunchedEffect(radarVolume, towerZone, towersEnabled, coresEnabled) {
+        val volume = radarVolume
+        val zone = towerZone
+        if (volume == null || zone == null || !towersEnabled) {
+            towerRenderer.clear()
+            towerStatus(
+                if (towersEnabled) "Storm towers: waiting for a storm" else "Storm towers: off"
+            )
+            return@LaunchedEffect
+        }
+
+        delay(250)
+
+        try {
+            val started = SystemClock.elapsedRealtime()
+            val mesh = withContext(Dispatchers.Default) {
+                StormTowerBuilder.build(volume, zone, coresEnabled)
+            }
+            val millis = SystemClock.elapsedRealtime() - started
+
+            if (mesh == null) {
+                towerRenderer.clear()
+                towerStatus("Storm towers: too detailed to draw here")
+            } else {
+                towerRenderer.show(mesh)
+                towerStatus(
+                    if (mesh.triangleCount == 0) {
+                        "Storm towers: no echoes of 30 dBZ or more in the storm area"
+                    } else {
+                        "Storm towers: %,d triangles (%,d core) • %d km grid • %d ms".format(
+                            mesh.triangleCount,
+                            mesh.coreTriangles,
+                            mesh.step,
+                            millis
+                        )
+                    }
+                )
+            }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (exception: Exception) {
+            towerStatus(
+                "Storm towers error: " + (exception.message ?: exception.javaClass.simpleName)
             )
         }
     }
@@ -253,6 +315,11 @@ fun RadarScene(
                     val anchorNode = parentNode
                     anchorNode.addChildNode(renderer.root)
                     onDispose { anchorNode.removeChildNode(renderer.root) }
+                }
+                DisposableEffect(parentNode, towerRenderer) {
+                    val anchorNode = parentNode
+                    anchorNode.addChildNode(towerRenderer.root)
+                    onDispose { anchorNode.removeChildNode(towerRenderer.root) }
                 }
             }
         }
