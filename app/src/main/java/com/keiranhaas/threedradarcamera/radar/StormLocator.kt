@@ -54,12 +54,7 @@ object StormLocator {
                 val elevation = sweep.radialElevationDegrees[radial].toDouble()
                 for (gate in 0 until sweep.gateCount) {
                     val dbz = sweep.dbzAt(radial, gate)
-                    if (dbz > peak[existing]) peak[existing] = dbz
-                    if (lastSweep[existing] != sweepIndex) {
-                        lastSweep[existing] = sweepIndex
-                        tilts[existing]++
-                    }
-                    continue
+                    if (dbz.isNaN() || dbz < thresholdDbz) continue
 
                     frame.toScene(
                         sweep.gateCenterRangeMeters(gate).toDouble(),
